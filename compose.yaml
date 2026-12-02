@@ -1,0 +1,49 @@
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD:-local_sys_password}
+      APP_USER: AEGIS
+      APP_USER_PASSWORD: ${DB_PASSWORD:-aegis_local}
+    ports:
+      - "1521:1521"
+    volumes:
+      - oracle-data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  city-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: city-api
+    environment:
+      DB_URL: jdbc:oracle:thin:@oracle:1521/FREEPDB1
+      DB_USER: AEGIS
+      DB_PASSWORD: ${DB_PASSWORD:-aegis_local}
+      DB_POOL_SIZE: 24
+    ports:
+      - "8080:8080"
+    depends_on:
+      oracle:
+        condition: service_healthy
+
+  sensor-simulator:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: sensor-simulator
+    environment:
+      API_URL: http://city-api:8080
+      SIMULATOR_CONCURRENCY: 32
+      SIMULATOR_BATCH_SIZE: 100
+      SIMULATOR_INTERVAL_MS: 10000
+    depends_on:
+      - city-api
+
+volumes:
+  oracle-data:

@@ -1,0 +1,18 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot'
+    id 'io.spring.dependency-management'
+}
+
+group = 'city.aegis'
+version = '0.1.0'
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+repositories { mavenCentral() }
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter'
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+springBoot { mainClass = 'city.aegis.simulator.SensorSimulatorApplication' }
+tasks.named('bootJar') { archiveFileName = 'sensor-simulator.jar' }
+tasks.named('test') { useJUnitPlatform() }

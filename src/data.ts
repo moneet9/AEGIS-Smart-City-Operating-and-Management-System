@@ -53,6 +53,7 @@ export interface Approval {
   asset: string;
   requestedBy: string;
   requestedAt: string;
+  reason?: string;
   risk: "High" | "Medium" | "Low";
   status: "Pending" | "Approved" | "Rejected";
 }

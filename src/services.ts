@@ -1,5 +1,4 @@
 import type { Alert, Approval, Asset, WorkOrder } from "./data";
-import { assets, initialAlerts, initialApprovals, initialWorkOrders } from "./data";
 
 export interface CityDataService {
   getAssets(): Promise<Asset[]>;
@@ -9,19 +8,30 @@ export interface CityDataService {
   sendCommand(assetId: string, command: string): Promise<{ requestId: string }>;
 }
 
-const delay = <T,>(value: T, ms = 220) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080/api";
 
-// Swap this implementation for REST/WebSocket adapters without changing UI contracts.
-export class MockCityDataService implements CityDataService {
-  getAssets = () => delay([...assets]);
-  getAlerts = () => delay([...initialAlerts]);
-  getWorkOrders = () => delay([...initialWorkOrders]);
-  getApprovals = () => delay([...initialApprovals]);
-  sendCommand = (_assetId: string, _command: string) =>
-    delay({ requestId: `CMD-${Date.now().toString().slice(-6)}` }, 500);
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_URL}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  if (!response.ok) throw new Error(`AEGIS API request failed (${response.status} ${response.statusText})`);
+  return response.json() as Promise<T>;
 }
 
-export const cityService: CityDataService = new MockCityDataService();
+export class ApiCityDataService implements CityDataService {
+  getAssets = () => request<Asset[]>("/assets");
+  getAlerts = () => request<Alert[]>("/alerts");
+  getWorkOrders = () => request<WorkOrder[]>("/work-orders");
+  getApprovals = () => request<Approval[]>("/approvals");
+  sendCommand = (assetId: string, command: string) =>
+    request<{ requestId: string }>(`/assets/${encodeURIComponent(assetId)}/commands`, {
+      method: "POST",
+      body: JSON.stringify({ command, reason: "Requested from AEGIS dashboard" }),
+    });
+}
+
+export const cityService: CityDataService = new ApiCityDataService();
 
 export function downloadCsv(filename: string, rows: Record<string, string | number>[]) {
   if (!rows.length) return;
