@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import * as echarts from "echarts";
 import {
   type Alert,
   type Approval,
@@ -70,6 +71,26 @@ function Sparkline({ values = trendData, color = "var(--accent)", height = 72 }:
   const min = Math.min(...values) - 4, max = Math.max(...values) + 4;
   const points = values.map((v, i) => `${(i / (values.length - 1)) * 100},${height - ((v - min) / (max - min)) * height}`).join(" ");
   return <svg className="sparkline" viewBox={`0 0 100 ${height}`} preserveAspectRatio="none" aria-label="Trend chart"><defs><linearGradient id="chartFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor={color} stopOpacity=".28" /><stop offset="1" stopColor={color} stopOpacity="0" /></linearGradient></defs><polygon points={`0,${height} ${points} 100,${height}`} fill="url(#chartFill)" /><polyline points={points} fill="none" stroke={color} strokeWidth="2" vectorEffect="non-scaling-stroke" /></svg>;
+}
+
+function EChartLine({ values, height = 180 }: { values: number[]; height?: number }) {
+  const [element, setElement] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!element) return;
+    const chart = echarts.init(element);
+    chart.setOption({
+      animationDuration: 450,
+      grid: { left: 40, right: 14, top: 12, bottom: 24 },
+      tooltip: { trigger: "axis" },
+      xAxis: { type: "category", boundaryGap: false, data: values.map((_, i) => `${i + 1}`), axisLabel: { color: "#8190a7" }, axisLine: { lineStyle: { color: "#35465d" } } },
+      yAxis: { type: "value", min: 0, max: 100, axisLabel: { color: "#8190a7" }, splitLine: { lineStyle: { color: "#29394f" } } },
+      series: [{ name: "City health", type: "line", smooth: true, symbol: "none", data: values, lineStyle: { width: 3, color: "#4c8cff" }, areaStyle: { color: "rgba(76,140,255,.16)" } }],
+    });
+    const resize = () => chart.resize();
+    window.addEventListener("resize", resize);
+    return () => { window.removeEventListener("resize", resize); chart.dispose(); };
+  }, [element, values]);
+  return <div ref={setElement} className="echart-line" style={{ height }} role="img" aria-label="City health trend chart" />;
 }
 
 function Donut({ value, label }: { value: number; label: string }) {
@@ -148,7 +169,7 @@ function Dashboard({ alerts, onNavigate }: { alerts: Alert[]; onNavigate: (p: Pa
       {[["Connected sensors","19,842","99.2%","sensor"],["Open incidents","24","6 critical","bell"],["Active work orders","142","18 due today","wrench"]].map((k,i)=><div className="card metric-card" key={k[0]}><div className={`metric-icon metric-${i}`}><Icon name={k[3]} /></div><span className="card-label">{k[0]}</span><h2>{k[1]}</h2><p>{k[2]}</p><Sparkline values={trendData.map((v,j)=>v-(i*8)+(j%3)*i)} height={34} /></div>)}
     </div>
     <div className="dashboard-grid">
-      <section className="card wide trend-card"><div className="card-head"><div><h3>City performance</h3><p>Composite operational health by hour</p></div><div className="segmented"><button className="active">24H</button><button>7D</button><button>30D</button></div></div><div className="chart-wrap"><div className="y-axis"><span>100</span><span>75</span><span>50</span><span>25</span></div><Sparkline height={180} /><div className="x-axis"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>Now</span></div></div></section>
+      <section className="card wide trend-card"><div className="card-head"><div><h3>City performance</h3><p>Composite operational health by hour · Apache ECharts</p></div><div className="segmented"><button className="active">24H</button><button>7D</button><button>30D</button></div></div><EChartLine values={trendData} /></section>
       <section className="card"><div className="card-head"><div><h3>Operations by status</h3><p>Across all departments</p></div></div><div className="status-bars">{[["Operational",87,"#27b47e"],["Warning",8,"#f1a13b"],["Critical",3,"#ef5b65"],["Offline",2,"#8190a7"]].map(([n,v,c])=><div key={n}><div><span>{n}</span><b>{v}%</b></div><i><em style={{width:`${v}%`,background:c}} /></i></div>)}</div></section>
       <section className="card wide"><div className="card-head"><div><h3>Priority incidents</h3><p>Requires operational attention</p></div><button className="text-btn" onClick={()=>onNavigate("alerts")}>View all <Icon name="arrow" size={14} /></button></div><div className="incident-list">{alerts.slice(0,4).map(a=><button key={a.id} onClick={()=>onNavigate("alerts")}><span className={`incident-icon sev-${a.severity}`}><Icon name={a.severity==="critical"?"bell":"activity"} size={17} /></span><span><b>{a.title}</b><small>{a.asset} · {a.ward}</small></span><StatusBadge status={a.severity} /><time>{a.time}</time></button>)}</div></section>
       <section className="card"><div className="card-head"><div><h3>Department health</h3><p>Lowest scores first</p></div></div><div className="department-health">{departments.slice(0,6).map((d,i)=><button key={d.id} onClick={()=>onNavigate(`dept:${d.id}`)}><span>{d.short}</span><div><b>{d.name}</b><i><em style={{width:`${72+i*4}%`}} /></i></div><strong>{72+i*4}</strong></button>)}</div></section>
@@ -273,7 +294,7 @@ function AIChat({ open,onClose,online }: { open:boolean;onClose:()=>void;online:
 export default function App() {
   const [authenticated,setAuthenticated]=useState(false),[role,setRole]=useState<Role>("Supervisor"),[page,setPage]=useState<Page>("overview");
   const [collapsed,setCollapsed]=useState(false),[mobileNav,setMobileNav]=useState(false),[dark,setDark]=useState(true),[ward,setWard]=useState("All wards"),[range,setRange]=useState("24 hours"),[mode,setMode]=useState<"Live"|"History">("Live");
-  const [query,setQuery]=useState(""),[aiOpen,setAiOpen]=useState(false),[aiOnline,setAiOnline]=useState(true),[profileOpen,setProfileOpen]=useState(false);
+  const [query,setQuery]=useState(""),[aiOpen,setAiOpen]=useState(false),[aiOnline,setAiOnline]=useState(true),[profileOpen,setProfileOpen]=useState(false),[realtimeStatus,setRealtimeStatus]=useState("Connecting live feed");
   const [assetData,setAssetData]=useState<Asset[]>(seedAssets),[alerts,setAlerts]=useState(initialAlerts),[orders,setOrders]=useState(initialWorkOrders),[approvals,setApprovals]=useState(initialApprovals),[tick,setTick]=useState(0);
   const [audit,setAudit]=useState<AuditEntry[]>([
     {id:1,action:"Command approved",detail:"APR-769 · Restart pump controller",user:"Maya Rao",time:"10m ago"},
@@ -285,6 +306,22 @@ export default function App() {
   useEffect(()=>{if(!authenticated||mode!=="Live")return;const id=setInterval(()=>{setTick(t=>t+1);setAssetData(a=>a.map((x,i)=>i%11===0&&x.status!=="Offline"?{...x,health:Math.max(1,Math.min(100,x.health+(Math.random()>.5?1:-1))),updatedAt:"just now"}:x))},5000);return()=>clearInterval(id)},[authenticated,mode]);
   useEffect(()=>document.documentElement.dataset.theme=dark?"dark":"light",[dark]);
   useEffect(()=>{if(authenticated){cityService.getAssets().then(setAssetData).catch(()=>{});}},[authenticated]);
+  useEffect(()=>{
+    if(!authenticated)return;
+    const api = new URL(import.meta.env.VITE_API_URL ?? "http://localhost:8080/api", window.location.href);
+    const socket = new WebSocket(`${api.protocol === "https:" ? "wss:" : "ws:"}//${api.host}/ws/telemetry`);
+    socket.onopen=()=>setRealtimeStatus("Live feed connected");
+    socket.onclose=()=>setRealtimeStatus("Live feed disconnected");
+    socket.onerror=()=>setRealtimeStatus("Live feed unavailable");
+    socket.onmessage=(message)=>{
+      try {
+        const event=JSON.parse(message.data) as {assetId?:string;reading?:string};
+        if(!event.assetId)return;
+        setAssetData(current=>current.map(asset=>asset.id===event.assetId?{...asset,reading:event.reading??asset.reading,updatedAt:"just now"}:asset));
+      } catch { /* Ignore malformed messages and keep the dashboard online. */ }
+    };
+    return()=>socket.close();
+  },[authenticated]);
   const addAudit=(action:string,detail:string)=>setAudit(a=>[{id:Date.now(),action,detail,user:"Current user",time:"just now"},...a]);
   const navigate=(p:Page)=>{setPage(p);setMobileNav(false);setQuery("")};
   const searchResults=query.length>1?assetData.filter(a=>a.name.toLowerCase().includes(query.toLowerCase())||a.id.toLowerCase().includes(query.toLowerCase())).slice(0,6):[];
@@ -293,7 +330,7 @@ export default function App() {
   const titleFor=(id:string)=>navPrimary.find(x=>x[0]===id)?.[1]||navAdmin.find(x=>x[0]===id)?.[1]||"";
   return <div className={`app-shell ${collapsed?"sidebar-collapsed":""}`}>
     <aside className={`sidebar ${mobileNav?"mobile-open":""}`}><div className="sidebar-top"><div className="brand"><span className="brand-mark"><Icon name="shield"/></span><div><b>AEGIS</b><small>City Operations</small></div></div><button className="collapse-btn" onClick={()=>setCollapsed(!collapsed)} aria-label="Collapse sidebar"><Icon name="chevron"/></button></div>
-      <nav aria-label="Main navigation"><span className="nav-section">OPERATIONS</span>{navPrimary.map(([id,label,icon])=><button key={id} className={page===id?"active":""} onClick={()=>navigate(id)} title={label}><Icon name={icon}/><span>{label}</span>{id==="alerts"&&<b className="nav-count">{alerts.filter(a=>a.status!=="Resolved").length}</b>}{id==="approvals"&&<b className="nav-count">{approvals.filter(a=>a.status==="Pending").length}</b>}</button>)}<span className="nav-section">DEPARTMENTS</span>{departments.map(d=><button key={d.id} className={page===`dept:${d.id}`?"active":""} onClick={()=>navigate(`dept:${d.id}`)} title={d.name}><span className="dept-icon">{d.short}</span><span>{d.name}</span></button>)}<span className="nav-section">ADMINISTRATION</span>{navAdmin.map(([id,label,icon])=><button key={id} className={page===id?"active":""} onClick={()=>navigate(id)} title={label}><Icon name={icon}/><span>{label}</span></button>)}</nav><div className="sidebar-status"><span className="live-pulse"/><div><b>City network online</b><small>{tick?`Synced ${tick*5}s cycle`:"All services nominal"}</small></div></div></aside>
+      <nav aria-label="Main navigation"><span className="nav-section">OPERATIONS</span>{navPrimary.map(([id,label,icon])=><button key={id} className={page===id?"active":""} onClick={()=>navigate(id)} title={label}><Icon name={icon}/><span>{label}</span>{id==="alerts"&&<b className="nav-count">{alerts.filter(a=>a.status!=="Resolved").length}</b>}{id==="approvals"&&<b className="nav-count">{approvals.filter(a=>a.status==="Pending").length}</b>}</button>)}<span className="nav-section">DEPARTMENTS</span>{departments.map(d=><button key={d.id} className={page===`dept:${d.id}`?"active":""} onClick={()=>navigate(`dept:${d.id}`)} title={d.name}><span className="dept-icon">{d.short}</span><span>{d.name}</span></button>)}<span className="nav-section">ADMINISTRATION</span>{navAdmin.map(([id,label,icon])=><button key={id} className={page===id?"active":""} onClick={()=>navigate(id)} title={label}><Icon name={icon}/><span>{label}</span></button>)}</nav><div className="sidebar-status"><span className="live-pulse"/><div><b>City network online</b><small>{realtimeStatus}{tick?` · Synced ${tick*5}s cycle`:""}</small></div></div></aside>
     <header className="topbar"><button className="mobile-menu icon-btn" onClick={()=>setMobileNav(!mobileNav)}><Icon name="menu"/></button><div className="global-search"><Icon name="search" size={17}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search assets, alerts, locations…" aria-label="Global search"/><kbd>⌘ K</kbd>{query.length>1&&<div className="search-results">{searchResults.length?searchResults.map(a=><button key={a.id} onClick={()=>{navigate(`dept:${a.department}`);setQuery("")}}><Icon name="sensor"/><span><b>{a.name}</b><small>{a.id} · {a.ward}</small></span><StatusBadge status={a.status}/></button>):<EmptyState title="No matches" detail="Try an asset ID or location."/>}</div>}</div><div className="top-filters"><select value={ward} onChange={e=>setWard(e.target.value)} aria-label="Ward">{wards.map(w=><option key={w}>{w}</option>)}</select><select value={range} onChange={e=>setRange(e.target.value)} aria-label="Time range"><option>1 hour</option><option>24 hours</option><option>7 days</option><option>30 days</option></select><div className="mode-toggle"><button className={mode==="Live"?"active":""} onClick={()=>setMode("Live")}><span className="live-pulse"/>Live</button><button className={mode==="History"?"active":""} onClick={()=>setMode("History")}>History</button></div></div><div className="top-actions"><button className="icon-btn theme-btn" onClick={()=>setDark(!dark)} aria-label="Toggle theme"><Icon name={dark?"sun":"moon"}/></button><button className="icon-btn has-badge" onClick={()=>navigate("alerts")} aria-label="Alerts"><Icon name="bell"/><span>{alerts.filter(a=>a.status==="Open").length}</span></button><button className="ai-button" onClick={()=>setAiOpen(true)}><Icon name="spark"/>Ask AEGIS</button><div className="profile"><button onClick={()=>setProfileOpen(!profileOpen)}><span>MR</span><div><b>Maya Rao</b><small>{role}</small></div><Icon name="chevron" size={14}/></button>{profileOpen&&<div className="profile-menu"><button onClick={()=>{setDark(!dark);setProfileOpen(false)}}><Icon name={dark?"sun":"moon"}/>Switch theme</button><button onClick={()=>{setAiOnline(!aiOnline);setProfileOpen(false)}}><Icon name="monitor"/>{aiOnline?"Simulate AI offline":"Restore AI service"}</button><button onClick={()=>setAuthenticated(false)}><Icon name="logout"/>Sign out</button></div>}</div></div></header>
     <main className="content">
       {page==="overview"&&<Dashboard alerts={alerts} onNavigate={navigate}/>}
