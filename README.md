@@ -7,12 +7,12 @@ All city records and telemetry are synthetic.
 ## Capabilities
 
 - **City asset registry:** 384 seeded assets across 16 departments and eight wards.
-- **Sensor ingestion:** accepts timestamped readings, rejects unknown assets, and records event identifiers and rejection reasons for review.
+- **Sensor ingestion:** accepts timestamped readings, rejects unknown assets, and records event identifiers and rejection reasons for review. Kafka publishes accepted events to a replayable telemetry topic; consumer groups feed connected dashboards over WebSocket.
 - **Duplicate protection:** Oracle enforces unique sensor event IDs so repeated submissions do not update an asset twice.
 - **Operations data:** REST APIs serve city alerts, work orders, and command approvals.
 - **Command requests:** records requested actions and their reasons for supervisor review.
 - **Concurrent simulation:** a separate Java service publishes configurable batches of synthetic events using Java 21 virtual threads.
-- **Operational visibility:** Actuator health and metrics endpoints, with Prometheus metrics available for scraping.
+- **Operational visibility:** Actuator health and metrics endpoints, Prometheus metrics, Grafana dashboards, and optional Elasticsearch indexing for telemetry search.
 - **API reference:** interactive Swagger UI generated from the REST API.
 
 ## Architecture
@@ -21,32 +21,35 @@ All city records and telemetry are synthetic.
 flowchart LR
     SIM[Sensor simulator<br/>Java 21] -->|Concurrent HTTP events| API[City API<br/>Spring Boot]
     UI[React dashboard] -->|REST| API
-    API -->|Spring JDBC<br/>HikariCP| ORA[(Oracle Database Free)]
+    API -->|Spring JDBC + JPA/Hibernate| ORA[(Oracle Database Free)]
+    API --> REDIS[(Redis cache)]
+    API --> KAFKA[(Kafka telemetry topic)]
+    KAFKA -->|Consumer group| WS[WebSocket clients]
+    KAFKA -. optional indexing .-> ES[(Elasticsearch)]
     API -->|Versioned SQL changes| LIQ[Liquibase]
     API --> MET[Actuator<br/>Prometheus]
 ```
 
-Docker Compose runs the city API, simulator, and Oracle database as separate services. Liquibase creates and versions the database schema. The API uses Spring JDBC and prepared statements to read and update city records. Each accepted sensor event and its asset update are committed in one database transaction. Concurrent requests are bounded by the simulator configuration and the API's HikariCP connection pool.
+Docker Compose runs the city API, simulator, Oracle, Kafka, and Redis. Liquibase versions the schema, including monthly sensor-event partitions, replay indexes, an on-demand asset-status materialized view, and the `AEGIS_EVENT_OPS` PL/SQL replay helper. Spring JDBC handles existing operational queries and transactions; Spring Data JPA/Hibernate provides typed sensor-event replay queries. Redis caches asset reads for 30 seconds and the API evicts those entries when telemetry or asset updates arrive. Accepted sensor events publish to Kafka and are delivered to WebSocket clients by a consumer group. The database remains the durable replay source through `GET /api/sensors/events/replay`.
 
 ## Technology
 
 | Area | Technologies |
 | --- | --- |
-| Backend | Java 21, Spring Boot, Gradle, Spring MVC, Spring JDBC |
-| Database | Oracle Database Free, Oracle JDBC, Liquibase, HikariCP |
-| Concurrency | Java virtual threads, bounded concurrent event publishing |
-| API operations | REST, OpenAPI, Swagger UI, Actuator, Micrometer, Prometheus |
-| Runtime | Docker, Docker Compose |
-| Dashboard | React, TypeScript, Vite, Tailwind CSS |
+| Backend | Java 21, Spring Boot, Spring MVC, Spring Data JPA, Hibernate, Spring JDBC |
+| Messaging and caching | Apache Kafka, consumer groups, Oracle-backed event replay, Redis |
+| Database | Oracle Database Free, PL/SQL, range partitioning, indexes, materialized views, Liquibase |
+| Enterprise infrastructure | Linux, Bash, Docker, Jenkins, Prometheus, Grafana, optional Elasticsearch |
+| Dashboard | React, TypeScript, WebSocket, Apache ECharts, Vite, Tailwind CSS |
 
 ## Start the services
 
-Requirements: Docker Desktop with Docker Compose and enough memory for Oracle Database Free.
+Requirements: Docker Desktop with Docker Compose and enough memory for Oracle Database Free. The optional observability profile also starts Elasticsearch and needs more memory.
 
 From the repository root:
 
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
 The first Oracle startup can take a few minutes. The city API waits for the database health check before starting. Once the API is available, the sensor simulator begins publishing batches of readings.
@@ -56,8 +59,19 @@ The first Oracle startup can take a few minutes. The city API waits for the data
 | City API | `http://localhost:8080/api` |
 | API health | `http://localhost:8080/actuator/health` |
 | Prometheus metrics | `http://localhost:8080/actuator/prometheus` |
+| Kafka | `localhost:9092` |
+| Redis | `localhost:6379` |
+| Telemetry WebSocket | `ws://localhost:8080/ws/telemetry` |
 | Swagger UI | `http://localhost:8080/swagger-ui/index.html` |
 | Oracle listener | `localhost:1521/FREEPDB1` |
+
+Start Grafana, Prometheus, and Elasticsearch when you need the optional observability tools:
+
+```bash
+docker compose --profile observability up --build
+```
+
+Grafana is available at `http://localhost:3000` and Prometheus at `http://localhost:9090`. Set `ELASTICSEARCH_ENABLED=true` in `.env` to index consumed telemetry events in Elasticsearch. The event stream continues to WebSocket clients if search indexing is disabled or unavailable. `Jenkinsfile` defines the Linux/Java 21 CI pipeline, and `ops/start-local.sh` is a Bash helper for starting the services.
 
 Stop the services with:
 
@@ -86,6 +100,7 @@ All application endpoints are under `/api`.
 | `GET` | `/approvals` | List command requests awaiting review |
 | `POST` | `/assets/{id}/commands` | Submit a command request with a reason |
 | `POST` | `/sensors/events` | Submit one sensor reading |
+| `GET` | `/sensors/events/replay?since=<ISO-8601>` | Replay up to 500 durable events from the requested time |
 | `GET` | `/sensors/dead-letters` | List rejected sensor events |
 
 Example sensor event:

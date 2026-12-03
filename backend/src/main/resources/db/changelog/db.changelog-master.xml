@@ -3,4 +3,5 @@
                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.29.xsd">
     <include file="db/changelog/001-schema.sql"/>
+    <include file="db/changelog/002-oracle-analytics.sql"/>
 </databaseChangeLog>

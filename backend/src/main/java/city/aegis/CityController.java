@@ -13,15 +13,18 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api")
 public class CityController {
     private final CityService city;
+    private final TelemetryEventBus telemetry;
 
-    public CityController(CityService city) {
+    public CityController(CityService city, TelemetryEventBus telemetry) {
         this.city = city;
+        this.telemetry = telemetry;
     }
 
     public record EventBody(String eventId, String assetId, String reading, Instant observedAt) {}
@@ -104,10 +107,16 @@ public class CityController {
             body.eventId(), body.assetId(), body.reading(), body.observedAt()
         );
         Map<String, Object> result = city.accept(event);
+        if ("accepted".equals(result.get("status"))) telemetry.publish(event);
         HttpStatus status = "accepted".equals(result.get("status"))
             ? HttpStatus.ACCEPTED
             : HttpStatus.OK;
         return ResponseEntity.status(status).body(result);
+    }
+
+    @GetMapping("/sensors/events/replay")
+    public List<SensorEventRecord> replay(@RequestParam(required = false) Instant since) {
+        return city.replay(since == null ? Instant.EPOCH : since);
     }
 
     @GetMapping("/sensors/dead-letters")
