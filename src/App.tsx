@@ -17,7 +17,7 @@ import {
 } from "./data";
 import { cityService, downloadCsv } from "./services";
 
-type Page = "overview" | "map" | "alerts" | "work-orders" | "approvals" | "audit" | "reports" | "users" | "settings" | "system" | `dept:${string}`;
+type Page = "overview" | "map" | "alerts" | "work-orders" | "approvals" | "audit" | "reports" | "ai-evaluation" | "users" | "settings" | "system" | `dept:${string}`;
 type AuditEntry = { id: number; action: string; detail: string; user: string; time: string };
 
 const iconPaths: Record<string, string> = {
@@ -92,7 +92,7 @@ const navPrimary = [
   ["overview", "Command center", "grid"], ["map", "Digital twin", "map"], ["alerts", "Alerts", "bell"],
   ["work-orders", "Work orders", "wrench"], ["approvals", "Approvals", "check"], ["reports", "Reports", "file"],
 ] as const;
-const navAdmin = [["audit", "Audit log", "shield"], ["users", "Users & roles", "users"], ["settings", "Settings", "settings"], ["system", "System health", "monitor"]] as const;
+const navAdmin = [["ai-evaluation", "AI evaluation", "spark"], ["audit", "Audit log", "shield"], ["users", "Users & roles", "users"], ["settings", "Settings", "settings"], ["system", "System health", "monitor"]] as const;
 
 function Login({ onLogin }: { onLogin: (role: Role) => void }) {
   const [email, setEmail] = useState("operator@aegis.city");
@@ -211,6 +211,34 @@ function ReportsPage() {
   return <div className="page"><div className="page-title"><div><span className="eyebrow">ANALYSIS & COMPLIANCE</span><h1>Reports</h1><p>Build and export operational performance reports</p></div></div><div className="report-layout"><section className="card report-builder"><h3>New report</h3><p>Select sections and reporting period</p><label>Report name<input defaultValue="City operations summary"/></label><div className="form-row"><label>From<input type="date" defaultValue="2025-03-01"/></label><label>To<input type="date" defaultValue="2025-03-31"/></label></div><span className="field-label">Include sections</span><div className="report-options">{["City health","Incidents","Asset availability","Work orders","Department KPIs","Audit events"].map(x=><label key={x}><input type="checkbox" checked={selected.includes(x)} onChange={()=>toggle(x)}/><span><Icon name={x==="Audit events"?"shield":"activity"}/>{x}</span></label>)}</div><Button icon="download" onClick={generate} disabled={!selected.length||generating}>{generating?"Generating…":"Generate CSV report"}</Button>{done&&<div className="notice"><Icon name="check"/>{done}</div>}</section><section className="card saved-reports"><h3>Recent reports</h3>{["Weekly command briefing","Monthly resilience scorecard","Incident response audit","Utilities availability"].map((x,i)=><div key={x}><span className="report-icon"><Icon name="file"/></span><div><b>{x}</b><small>{i+1} days ago · CSV · {(1.2+i*.4).toFixed(1)} MB</small></div><button onClick={()=>downloadCsv(`${x}.csv`,[{Report:x,Status:"Complete"}])} className="icon-btn"><Icon name="download"/></button></div>)}</section></div></div>;
 }
 
+function AIEvaluationPage({ assets, alerts, addAudit }: { assets: Asset[]; alerts: Alert[]; addAudit: (action: string, detail: string) => void }) {
+  const [scope, setScope] = useState("All departments");
+  const [lastRun, setLastRun] = useState("");
+  const departmentsInData = [...new Set(assets.map((asset) => asset.department))];
+  const scopedAssets = scope === "All departments" ? assets : assets.filter((asset) => asset.department === scope);
+  const positive = (asset: Asset) => asset.status !== "Operational";
+  const predicted = (asset: Asset) => asset.health < 75 || asset.status === "Offline";
+  const tp = scopedAssets.filter((asset) => positive(asset) && predicted(asset)).length;
+  const fp = scopedAssets.filter((asset) => !positive(asset) && predicted(asset)).length;
+  const fn = scopedAssets.filter((asset) => positive(asset) && !predicted(asset)).length;
+  const precision = tp + fp ? Math.round((tp / (tp + fp)) * 100) : 100;
+  const recall = tp + fn ? Math.round((tp / (tp + fn)) * 100) : 100;
+  const agreement = scopedAssets.length ? Math.round(((tp + scopedAssets.length - tp - fp - fn) / scopedAssets.length) * 100) : 0;
+  const flagged = scopedAssets.filter((asset) => predicted(asset)).slice(0, 8);
+  const runEvaluation = () => {
+    const time = new Date().toLocaleString();
+    setLastRun(time);
+    addAudit("AI evaluation run", `${scope} · ${scopedAssets.length} assets · ${agreement}% proxy agreement`);
+  };
+  return <div className="page">
+    <div className="page-title"><div><span className="eyebrow">AI GOVERNANCE</span><h1>AI evaluation</h1><p>Review signal quality, coverage and safety before relying on AI insights</p></div><div className="title-actions"><Button variant="secondary" icon="download" onClick={() => downloadCsv("aegis-ai-evaluation.csv", scopedAssets.map((asset) => ({ Asset: asset.id, Department: departments.find((d) => d.id === asset.department)?.name ?? asset.department, Status: asset.status, Health: asset.health, Flagged: predicted(asset) ? "Yes" : "No", ProxyLabel: positive(asset) ? "Needs attention" : "Operational" })))}>Export results</Button><Button icon="activity" onClick={runEvaluation}>Run evaluation</Button></div></div>
+    <div className="evaluation-toolbar card"><label>Evaluation scope<select value={scope} onChange={(event) => setScope(event.target.value)}><option>All departments</option>{departmentsInData.map((id) => <option value={id} key={id}>{departments.find((d) => d.id === id)?.name ?? id}</option>)}</select></label><span><i className="live-pulse"/> Dataset ready · {scopedAssets.length} assets</span><small>{lastRun ? `Last run ${lastRun}` : "No evaluation run in this session"}</small></div>
+    <div className="system-kpis evaluation-kpis">{[[`${agreement}%`, "Proxy label agreement", "Agreement with asset status proxy"], [`${precision}%`, "Precision", `${tp} true positives · ${fp} false positives`], [`${recall}%`, "Recall", `${tp} detected · ${fn} missed proxy cases`], [`${scopedAssets.length ? Math.round((scopedAssets.length / Math.max(1, assets.length)) * 100) : 0}%`, "Asset coverage", `${scopedAssets.length} of ${assets.length} available assets`]].map(([value, label, detail]) => <div className="card" key={label}><strong>{value}</strong><span>{label}</span><small>{detail}</small></div>)}</div>
+    <div className="evaluation-grid"><section className="card"><div className="card-head"><div><h3>Evaluation checks</h3><p>Operational guardrails and data quality</p></div><StatusBadge status="Ready"/></div><div className="evaluation-checks">{[["Coverage", `${scopedAssets.length} assets included`, "Pass"], ["Critical alert traceability", `${alerts.filter((alert) => alert.severity === "critical" && alert.status !== "Resolved").length} active critical alerts linked to operations`, "Review"], ["Command safety", "AI insights are read-only; commands require approval", "Pass"], ["Data freshness", `${scopedAssets.filter((asset) => asset.updatedAt.includes("ago") && Number.parseInt(asset.updatedAt) > 10).length} assets older than 10 minutes`, "Review"]].map(([label, detail, status]) => <div key={label}><span className={status === "Pass" ? "check-pass" : "check-review"}><Icon name={status === "Pass" ? "check" : "clock"} size={15}/></span><div><b>{label}</b><small>{detail}</small></div><StatusBadge status={status}/></div>)}</div></section><section className="card evaluation-method"><div className="card-head"><div><h3>How to read these results</h3><p>Transparent evaluation basis</p></div></div><p>For this demo, non-operational asset status is used as a proxy label and low health or offline status is treated as an AI flag. These metrics check agreement with that rule; they are not measured model accuracy.</p><div><b>What to add for production evaluation</b><span>Human-reviewed ground truth, time-based holdout data, per-department error rates, drift monitoring and documented model/version metadata.</span></div></section></div>
+    <section className="card table-card evaluation-table"><div className="card-head"><div><h3>Flagged asset sample</h3><p>{flagged.length} of {scopedAssets.filter(predicted).length} flagged assets · inspect before action</p></div></div>{flagged.length ? <div className="table-scroll"><table><thead><tr><th>Asset</th><th>Department</th><th>Status</th><th>Health</th><th>Evaluation signal</th></tr></thead><tbody>{flagged.map((asset) => <tr key={asset.id}><td className="mono">{asset.id}</td><td>{departments.find((d) => d.id === asset.department)?.name}</td><td><StatusBadge status={asset.status}/></td><td>{asset.health || "—"}</td><td>{asset.status === "Offline" ? "Offline reading" : "Health below 75"}</td></tr>)}</tbody></table></div> : <EmptyState title="No flagged assets" detail="No assets matched the current evaluation rule."/>}</section>
+  </div>;
+}
+
 function AuditPage({ entries }: { entries:AuditEntry[] }) {
   const [q,setQ]=useState("");
   const shown=entries.filter(e=>(e.action+e.detail+e.user).toLowerCase().includes(q.toLowerCase()));
@@ -274,6 +302,7 @@ export default function App() {
       {page==="work-orders"&&<WorkOrdersPage orders={orders} setOrders={setOrders} role={role} addAudit={addAudit}/>}
       {page==="approvals"&&<ApprovalsPage approvals={approvals} setApprovals={setApprovals} role={role} addAudit={addAudit}/>}
       {page==="reports"&&<ReportsPage/>}{page==="audit"&&<AuditPage entries={audit}/>}
+      {page==="ai-evaluation"&&<AIEvaluationPage assets={assetData} alerts={alerts} addAudit={addAudit}/>}
       {page==="users"&&<UsersPage role={role} addAudit={addAudit}/>}
       {page==="settings"&&<SettingsPage dark={dark} setDark={setDark} addAudit={addAudit}/>}
       {page==="system"&&<SystemPage/>}
