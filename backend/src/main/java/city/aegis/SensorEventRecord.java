@@ -19,6 +19,15 @@ public class SensorEventRecord {
     @Column(name = "reading", nullable = false, length = 120)
     private String reading;
 
+    @Column(name = "reading_value", precision = 18, scale = 6)
+    private Double value;
+
+    @Column(name = "reading_unit", length = 24)
+    private String unit;
+
+    @Column(name = "operational_status", length = 16)
+    private String status;
+
     @Column(name = "observed_at", nullable = false)
     private Instant observedAt;
 
@@ -30,6 +39,9 @@ public class SensorEventRecord {
     public String getEventId() { return eventId; }
     public String getAssetId() { return assetId; }
     public String getReading() { return reading; }
+    public Double getValue() { return value; }
+    public String getUnit() { return unit; }
+    public String getStatus() { return status; }
     public Instant getObservedAt() { return observedAt; }
     public Instant getReceivedAt() { return receivedAt; }
 }

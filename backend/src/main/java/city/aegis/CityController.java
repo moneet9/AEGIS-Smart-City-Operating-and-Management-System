@@ -21,13 +21,15 @@ import org.springframework.web.bind.annotation.RestController;
 public class CityController {
     private final CityService city;
     private final TelemetryEventBus telemetry;
+    private final TelemetryForecastService forecasts;
 
-    public CityController(CityService city, TelemetryEventBus telemetry) {
+    public CityController(CityService city, TelemetryEventBus telemetry, TelemetryForecastService forecasts) {
         this.city = city;
         this.telemetry = telemetry;
+        this.forecasts = forecasts;
     }
 
-    public record EventBody(String eventId, String assetId, String reading, Instant observedAt) {}
+    public record EventBody(String eventId, String assetId, double value, String unit, String status, Instant observedAt) {}
 
     @GetMapping("/health")
     public Map<String, Object> health() {
@@ -104,7 +106,7 @@ public class CityController {
     @PostMapping("/sensors/events")
     public ResponseEntity<Map<String, Object>> ingest(@RequestBody EventBody body) {
         SensorEvent event = new SensorEvent(
-            body.eventId(), body.assetId(), body.reading(), body.observedAt()
+            body.eventId(), body.assetId(), body.value(), body.unit(), body.status(), body.observedAt()
         );
         Map<String, Object> result = city.accept(event);
         if ("accepted".equals(result.get("status"))) telemetry.publish(event);
@@ -117,6 +119,18 @@ public class CityController {
     @GetMapping("/sensors/events/replay")
     public List<SensorEventRecord> replay(@RequestParam(required = false) Instant since) {
         return city.replay(since == null ? Instant.EPOCH : since);
+    }
+
+    @GetMapping("/assets/{id}/forecast")
+    public ResponseEntity<?> forecast(@PathVariable String id, @RequestParam(defaultValue = "12") int horizon) {
+        if (city.asset(id) == null) return ResponseEntity.notFound().build();
+        try {
+            return ResponseEntity.ok(forecasts.forecast(id, horizon));
+        } catch (IllegalArgumentException invalid) {
+            return ResponseEntity.badRequest().body(Map.of("error", invalid.getMessage()));
+        } catch (TelemetryForecastService.InsufficientHistoryException insufficient) {
+            return ResponseEntity.unprocessableEntity().body(Map.of("error", insufficient.getMessage()));
+        }
     }
 
     @GetMapping("/sensors/dead-letters")

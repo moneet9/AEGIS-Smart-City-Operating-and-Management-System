@@ -51,7 +51,7 @@ public final class CityModels {
         String status
     ) {}
 
-    public record SensorEvent(String eventId, String assetId, String reading, Instant observedAt) {}
+    public record SensorEvent(String eventId, String assetId, double value, String unit, String status, Instant observedAt) {}
 
     public record CommandRequest(String command, String reason, String requestedBy) {}
 

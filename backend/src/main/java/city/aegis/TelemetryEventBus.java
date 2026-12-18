@@ -44,7 +44,9 @@ public class TelemetryEventBus {
         if (searchEnabled) {
             try {
                 CityModels.SensorEvent event = mapper.readValue(payload, CityModels.SensorEvent.class);
-                search.getObject().save(new TelemetryDocument(event.eventId(), event.assetId(), event.reading(), event.observedAt()));
+                search.getObject().save(new TelemetryDocument(event.eventId(), event.assetId(),
+                    String.format(java.util.Locale.ROOT, "%.2f %s", event.value(), event.unit()),
+                    event.value(), event.unit(), event.status(), event.observedAt()));
             } catch (Exception ignored) {
                 // Search indexing must not hold up live telemetry delivery.
             }

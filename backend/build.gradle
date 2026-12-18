@@ -4,6 +4,16 @@ plugins {
     id 'io.spring.dependency-management'
 }
 
+ext {
+    set('springAiVersion', '1.1.8')
+}
+
+dependencyManagement {
+    imports {
+        mavenBom "org.springframework.ai:spring-ai-bom:${springAiVersion}"
+    }
+}
+
 group = 'city.aegis'
 version = '0.1.0'
 java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
@@ -21,6 +31,8 @@ dependencies {
     implementation 'org.liquibase:liquibase-core'
     implementation 'io.micrometer:micrometer-registry-prometheus'
     implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:2.9.0'
+    implementation 'org.springframework.ai:spring-ai-starter-model-openai'
+    implementation 'org.springframework.ai:spring-ai-starter-vector-store-oracle'
     runtimeOnly 'com.oracle.database.jdbc:ojdbc11:23.26.4.0.0'
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
 }

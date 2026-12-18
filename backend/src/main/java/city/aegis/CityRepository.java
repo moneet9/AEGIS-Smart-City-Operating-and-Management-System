@@ -4,6 +4,7 @@ import static city.aegis.CityModels.*;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -78,6 +79,22 @@ public class CityRepository {
             .orElse(null);
     }
 
+    public List<TelemetryPoint> telemetryHistory(String assetId, int limit) {
+        List<TelemetryPoint> points = jdbc.query(
+            "select observed_at, reading_value, reading_unit from "
+                + "(select observed_at, reading_value, reading_unit from sensor_events "
+                + "where asset_id=? and reading_value is not null order by observed_at desc) "
+                + "where rownum <= ?",
+            (rs, row) -> new TelemetryPoint(
+                rs.getTimestamp("observed_at").toInstant(),
+                rs.getDouble("reading_value"),
+                rs.getString("reading_unit")
+            ), assetId, limit
+        );
+        Collections.reverse(points);
+        return points;
+    }
+
     public int updateAsset(String id, Asset asset) {
         return jdbc.update(
             "update city_assets set name=?, department=?, ward=?, asset_type=?, status=?, "
@@ -93,6 +110,8 @@ public class CityRepository {
             id
         );
     }
+
+    public record TelemetryPoint(Instant observedAt, double value, String unit) {}
 
     public List<Alert> alerts() {
         return jdbc.query("select * from city_alerts order by alert_id desc", ALERT_ROW_MAPPER);
@@ -145,9 +164,11 @@ public class CityRepository {
     public Map<String, Object> accept(SensorEvent event) {
         if (event.eventId() == null || event.eventId().isBlank()
             || event.assetId() == null || event.assetId().isBlank()
-            || event.reading() == null || event.reading().isBlank()
+            || !Double.isFinite(event.value())
+            || event.unit() == null || event.unit().isBlank() || event.unit().length() > 24
+            || event.status() == null || !java.util.Set.of("NORMAL", "WARNING", "CRITICAL").contains(event.status().toUpperCase(java.util.Locale.ROOT))
             || event.observedAt() == null) {
-            deadLetter(event, "eventId, assetId, reading and observedAt are required");
+            deadLetter(event, "eventId, assetId, finite value, unit, status and observedAt are required");
             return Map.of("status", "dead-lettered", "reason", "invalid event");
         }
 
@@ -159,10 +180,13 @@ public class CityRepository {
         try {
             jdbc.update(
                 "insert into sensor_events "
-                    + "(event_id, asset_id, reading, observed_at, received_at) values (?, ?, ?, ?, ?)",
+                    + "(event_id, asset_id, reading, reading_value, reading_unit, operational_status, observed_at, received_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
                 event.eventId(),
                 event.assetId(),
-                event.reading(),
+                String.format(java.util.Locale.ROOT, "%.2f %s", event.value(), event.unit()),
+                event.value(),
+                event.unit(),
+                event.status(),
                 Timestamp.from(event.observedAt()),
                 Timestamp.from(Instant.now())
             );
@@ -170,9 +194,16 @@ public class CityRepository {
             return Map.of("status", "duplicate", "eventId", event.eventId());
         }
 
+        String assetStatus = switch (event.status().toUpperCase(java.util.Locale.ROOT)) {
+            case "NORMAL" -> "Operational";
+            case "WARNING" -> "Warning";
+            case "CRITICAL" -> "Critical";
+            default -> event.status();
+        };
         jdbc.update(
-            "update city_assets set reading=?, updated_at=? where asset_id=?",
-            event.reading(),
+            "update city_assets set reading=?, status=?, updated_at=? where asset_id=?",
+            String.format(java.util.Locale.ROOT, "%.2f %s", event.value(), event.unit()),
+            assetStatus,
             "just now",
             event.assetId()
         );

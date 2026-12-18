@@ -12,6 +12,8 @@ All city records and telemetry are synthetic.
 - **Operations data:** REST APIs serve city alerts, work orders, and command approvals.
 - **Command requests:** records requested actions and their reasons for supervisor review.
 - **Concurrent simulation:** a separate Java service publishes configurable batches of synthetic events using Java 21 virtual threads.
+- **Telemetry forecasting:** per-asset short-range forecasts use ordinary least-squares regression over structured sensor history and include a residual-based prediction interval.
+- **AEGIS AI insights:** optional Spring AI chat explains city snapshots and sensor forecasts from read-only database context; it cannot execute commands.
 - **Operational visibility:** Actuator health and metrics endpoints, Prometheus metrics, Grafana dashboards, and optional Elasticsearch indexing for telemetry search.
 - **API reference:** interactive Swagger UI generated from the REST API.
 
@@ -27,6 +29,8 @@ flowchart LR
     KAFKA -->|Consumer group| WS[WebSocket clients]
     KAFKA -. optional indexing .-> ES[(Elasticsearch)]
     API -->|Versioned SQL changes| LIQ[Liquibase]
+    API -->|Spring AI chat and embeddings| LM[LM Studio local models]
+    API -->|Vector similarity search| ORA[(Oracle 23ai vector store)]
     API --> MET[Actuator<br/>Prometheus]
 ```
 
@@ -101,6 +105,12 @@ All application endpoints are under `/api`.
 | `POST` | `/assets/{id}/commands` | Submit a command request with a reason |
 | `POST` | `/sensors/events` | Submit one sensor reading |
 | `GET` | `/sensors/events/replay?since=<ISO-8601>` | Replay up to 500 durable events from the requested time |
+| `GET` | `/assets/{id}/forecast?horizon=12` | Forecast upcoming readings; requires at least eight structured readings |
+| `POST` | `/ai/insights` | Optional city assistant. Body: `{"question":"Summarize current warnings","assetId":"EL-0009"}`; `assetId` is optional |
+| `POST` | `/ai/assets/{id}/insights?horizon=12` | Optional natural-language explanation of one asset forecast |
+| `POST` | `/ai/knowledge/documents` | Add or replace a knowledge document; requires `X-AEGIS-Knowledge-Key` |
+| `GET` | `/ai/knowledge/search?question=...&category=safety&topK=6` | Inspect retrieved text passages and source metadata |
+| `DELETE` | `/ai/knowledge/documents?category=safety&source=manual.md` | Remove all chunks for a source; requires the knowledge key |
 | `GET` | `/sensors/dead-letters` | List rejected sensor events |
 
 Example sensor event:
@@ -109,12 +119,35 @@ Example sensor event:
 {
   "eventId": "demo-event-001",
   "assetId": "AQ-0001",
-  "reading": "42",
+  "value": 42.0,
+  "unit": "µg/m³",
+  "status": "NORMAL",
   "observedAt": "2026-12-02T10:00:00Z"
 }
 ```
 
 The first valid submission returns `202 Accepted`. Reusing an event ID returns `200 OK` with a duplicate status. Events missing required fields and events referencing unknown assets are recorded in the dead-letter table with their rejection reason.
+
+### Forecasting and AI
+
+The forecast endpoint fits a transparent linear regression to the latest 500 numeric readings for one asset. It requires at least eight readings, predicts up to 48 median sampling intervals ahead, and reports a residual-based 95% prediction interval. This is a short-range baseline, not a failure-prediction model; validate and calibrate it against real sensor history before operational use. The simulator needs several cycles before each asset has enough readings to forecast.
+
+The AI assistant uses LM Studio’s local OpenAI-compatible server for chat and text embeddings, and Oracle 23ai for persistent vector search. Spring AI exposes LM Studio through its OpenAI model client by changing the base URL and model identifier; Oracle 23ai is supported as a Spring AI vector store. [LM Studio API compatibility](https://lmstudio.ai/docs/developer/openai-compat), [Spring AI provider setup](https://docs.spring.io/spring-ai/reference/get-started/choose-provider.html), [Spring AI Oracle vector store](https://docs.spring.io/spring-ai/reference/integrations/vector-stores/oracle.html).
+
+Start LM Studio’s local server on port 1234, load one instruct/chat model and one embedding model, and copy the exact model identifiers shown by LM Studio. In `.env`, set `AI_ENABLED=true`, `AI_MODEL_PROVIDER=openai`, `AI_EMBEDDING_PROVIDER=openai`, `AI_VECTORSTORE_PROVIDER=oracle`, `RAG_ENABLED=true`, `AI_CHAT_MODEL=<loaded-chat-model-id>`, `AI_EMBEDDING_MODEL=<loaded-embedding-model-id>`, and a long random `RAG_INGEST_API_KEY`. Compose connects to `http://host.docker.internal:1234/v1`; when running the backend directly on the host, use `http://localhost:1234/v1`. `RAG_INITIALIZE_SCHEMA=true` lets Spring AI create its Oracle vector table. The default settings leave chat and RAG disabled.
+
+Ingest operational documents as JSON using the knowledge key. Example:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8080/api/ai/knowledge/documents `
+  -Headers @{ "X-AEGIS-Knowledge-Key" = $env:RAG_INGEST_API_KEY } `
+  -ContentType "application/json" `
+  -Body (@{ title="Pump maintenance guide"; source="pump-maintenance.md"; category="maintenance"; content="Paste document text here." } | ConvertTo-Json)
+```
+
+Ingestion replaces a source’s old chunks, breaks text into paragraph-aware overlapping chunks, and records title, source, category, and chunk metadata. Retrieval applies an optional category filter, a similarity threshold, and a small lexical rerank over vector-search candidates. Ask AEGIS then supplies retrieved passages to the local chat model and returns source references; it says when the documents do not contain an answer. Keep the ingestion key private. The assistant is read-only and does not run commands.
+
+Embeddings retrieve semantically related text; they do not forecast numeric time series. AEGIS forecasts sensor values with the separate regression endpoint. No autonomous command agent is included because a model should not control city infrastructure through an unreviewed chat loop.
 
 ## Configure the simulator
 

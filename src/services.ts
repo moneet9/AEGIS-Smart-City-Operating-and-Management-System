@@ -6,6 +6,14 @@ export interface CityDataService {
   getWorkOrders(): Promise<WorkOrder[]>;
   getApprovals(): Promise<Approval[]>;
   sendCommand(assetId: string, command: string): Promise<{ requestId: string }>;
+  askAssistant(question: string, assetId?: string): Promise<AssistantAnswer>;
+}
+
+export interface AssistantAnswer {
+  assetId: string | null;
+  answer: string;
+  forecast: unknown | null;
+  sources: { citation: number; title: string; source: string; category: string; chunk: number; chunks: number }[];
 }
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080/api";
@@ -29,6 +37,11 @@ export class ApiCityDataService implements CityDataService {
       method: "POST",
       body: JSON.stringify({ command, reason: "Requested from AEGIS dashboard" }),
     });
+  askAssistant = (question: string, assetId?: string) =>
+    request<AssistantAnswer>("/ai/insights", {
+      method: "POST",
+      body: JSON.stringify({ question, assetId }),
+    });
 }
 
 export const cityService: CityDataService = new ApiCityDataService();
@@ -36,7 +49,7 @@ export const cityService: CityDataService = new ApiCityDataService();
 export function downloadCsv(filename: string, rows: Record<string, string | number>[]) {
   if (!rows.length) return;
   const headers = Object.keys(rows[0]);
-  const quote = (value: string | number) => `"${String(value).replaceAll('"', '""')}"`;
+  const quote = (value: string | number) => `"${String(value).replace(/"/g, '""')}"`;
   const csv = [headers.join(","), ...rows.map((row) => headers.map((h) => quote(row[h])).join(","))].join("\n");
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));

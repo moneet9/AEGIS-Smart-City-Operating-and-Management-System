@@ -285,10 +285,10 @@ function SystemPage() {
 }
 
 function AIChat({ open,onClose,online }: { open:boolean;onClose:()=>void;online:boolean }) {
-  const [messages,setMessages]=useState<{from:"ai"|"user";text:string}[]>([{from:"ai",text:"I’m AEGIS Assist. I can summarize city conditions, explain alerts and cite operational sources. I cannot execute commands."}]),[input,setInput]=useState("");
-  const send=(e:React.FormEvent)=>{e.preventDefault();if(!input.trim()||!online)return;const q=input;setMessages(m=>[...m,{from:"user",text:q}]);setInput("");setTimeout(()=>setMessages(m=>[...m,{from:"ai",text:"The city health index is 87, up 2.4% since yesterday. Two critical incidents need attention: transformer EL-0009 and flood sensor WF-0018. Source: Live telemetry · Alert queue · updated now."}]),450)};
+  const [messages,setMessages]=useState<{from:"ai"|"user";text:string}[]>([{from:"ai",text:"I’m AEGIS Assist. I can summarize the current asset and alert data, or explain a sensor forecast. I provide read-only insights and cannot execute commands."}]),[input,setInput]=useState(""),[busy,setBusy]=useState(false);
+  const send=async(e:React.FormEvent)=>{e.preventDefault();if(!input.trim()||!online||busy)return;const q=input.trim();setMessages(m=>[...m,{from:"user",text:q}]);setInput("");setBusy(true);const assetId=q.match(/\b(?:AQ|WQ|NS|LP|PI|EL|WS|SL|GI|TR|VP|IN|WM|HE|WF|MS)-\d{4}\b/i)?.[0]?.toUpperCase();try{const result=await cityService.askAssistant(q,assetId);const citations=result.sources?.length?"\n\nSources:\n"+result.sources.map(source=>`[${source.citation}] ${source.title} — ${source.source} (chunk ${source.chunk}/${source.chunks})`).join("\n"):"";setMessages(m=>[...m,{from:"ai",text:result.answer+citations}])}catch(error){const detail=error instanceof Error&&error.message.includes("(404")?"AI is not enabled. Configure AI_ENABLED=true and AI_MODEL_PROVIDER=openai for the city-api service.":"I couldn’t get an answer from the AI service. Check that the API and local model are available.";setMessages(m=>[...m,{from:"ai",text:detail}])}finally{setBusy(false)}};
   if(!open)return null;
-  return <aside className="ai-panel"><div className="ai-head"><span><Icon name="spark"/><div><b>AEGIS Assist</b><small>{online?"Online · read-only":"Offline"}</small></div></span><button onClick={onClose} className="icon-btn"><Icon name="close"/></button></div>{!online&&<div className="ai-offline"><Icon name="monitor"/><h3>Assistant unavailable</h3><p>The AI service is offline. City operations and manual controls remain available.</p></div>}<div className="messages">{messages.map((m,i)=><div className={`message ${m.from}`} key={i}>{m.from==="ai"&&<span><Icon name="spark" size={15}/></span>}<p>{m.text}</p></div>)}</div>{online&&<form className="ai-input" onSubmit={send}><textarea value={input} onChange={e=>setInput(e.target.value)} placeholder="Ask about city operations…" rows={2}/><button aria-label="Send" disabled={!input.trim()}><Icon name="arrow"/></button><small><Icon name="shield" size={12}/>AI provides insights only and never executes commands.</small></form>}</aside>;
+  return <aside className="ai-panel"><div className="ai-head"><span><Icon name="spark"/><div><b>AEGIS Assist</b><small>{online?"Connected · read-only":"Offline"}</small></div></span><button onClick={onClose} className="icon-btn"><Icon name="close"/></button></div>{!online&&<div className="ai-offline"><Icon name="monitor"/><h3>Assistant unavailable</h3><p>The AI service is offline. City operations and manual controls remain available.</p></div>}<div className="messages">{messages.map((m,i)=><div className={`message ${m.from}`} key={i}>{m.from==="ai"&&<span><Icon name="spark" size={15}/></span>}<p>{m.text}</p></div>)}</div>{online&&<form className="ai-input" onSubmit={send}><textarea value={input} onChange={e=>setInput(e.target.value)} placeholder="Ask about city operations…" rows={2} disabled={busy}/><button aria-label="Send" disabled={!input.trim()||busy}><Icon name="arrow"/></button><small><Icon name="shield" size={12}/>{busy?"Checking city data…":"AI provides read-only insights; it cannot execute commands."}</small></form>}</aside>;
 }
 
 export default function App() {
@@ -304,7 +304,7 @@ export default function App() {
     {id:5,action:"Settings updated",detail:"Stale threshold changed to 10 minutes",user:"Leena Iyer",time:"Yesterday"},
   ]);
   useEffect(()=>{if(!authenticated||mode!=="Live")return;const id=setInterval(()=>{setTick(t=>t+1);setAssetData(a=>a.map((x,i)=>i%11===0&&x.status!=="Offline"?{...x,health:Math.max(1,Math.min(100,x.health+(Math.random()>.5?1:-1))),updatedAt:"just now"}:x))},5000);return()=>clearInterval(id)},[authenticated,mode]);
-  useEffect(()=>document.documentElement.dataset.theme=dark?"dark":"light",[dark]);
+  useEffect(()=>{document.documentElement.dataset.theme=dark?"dark":"light"},[dark]);
   useEffect(()=>{if(authenticated){cityService.getAssets().then(setAssetData).catch(()=>{});}},[authenticated]);
   useEffect(()=>{
     if(!authenticated)return;
@@ -315,9 +315,11 @@ export default function App() {
     socket.onerror=()=>setRealtimeStatus("Live feed unavailable");
     socket.onmessage=(message)=>{
       try {
-        const event=JSON.parse(message.data) as {assetId?:string;reading?:string};
+        const event=JSON.parse(message.data) as {assetId?:string;reading?:string;value?:number;unit?:string;status?:string};
         if(!event.assetId)return;
-        setAssetData(current=>current.map(asset=>asset.id===event.assetId?{...asset,reading:event.reading??asset.reading,updatedAt:"just now"}:asset));
+        const status=event.status==="NORMAL"?"Operational":event.status==="WARNING"?"Warning":event.status==="CRITICAL"?"Critical":undefined;
+        const reading=event.reading??(event.value!==undefined?`${event.value.toFixed(2)} ${event.unit??""}`.trim():undefined);
+        setAssetData(current=>current.map(asset=>asset.id===event.assetId?{...asset,reading:reading??asset.reading,status:status??asset.status,updatedAt:"just now"}:asset));
       } catch { /* Ignore malformed messages and keep the dashboard online. */ }
     };
     return()=>socket.close();
