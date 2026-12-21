@@ -10,6 +10,13 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
+    @ExceptionHandler(org.springframework.web.bind.MethodArgumentNotValidException.class)
+    public ProblemDetail invalidFields(org.springframework.web.bind.MethodArgumentNotValidException error) {
+        ProblemDetail problem=ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,"Request fields are invalid.");
+        problem.setProperty("fields",error.getBindingResult().getFieldErrors().stream()
+            .map(e->java.util.Map.of("field",e.getField(),"message",java.util.Objects.toString(e.getDefaultMessage(),"Invalid"))).toList());
+        return problem;
+    }
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ProblemDetail malformedRequest() {
         return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Request body or timestamp format is invalid.");

@@ -24,7 +24,7 @@ public class CityRepository {
         rs.getString("asset_type"),
         rs.getString("status"),
         rs.getString("reading"),
-        rs.getString("updated_at"),
+        rs.getTimestamp("updated_at").toInstant().toString(),
         rs.getInt("health")
     );
 
@@ -35,7 +35,7 @@ public class CityRepository {
         rs.getString("ward"),
         rs.getString("severity"),
         rs.getString("status"),
-        rs.getString("event_time"),
+        rs.getTimestamp("event_time").toInstant().toString(),
         rs.getString("asset_id"),
         rs.getString("owner")
     );
@@ -56,20 +56,28 @@ public class CityRepository {
         rs.getString("command"),
         rs.getString("asset_id"),
         rs.getString("requested_by"),
-        rs.getString("requested_at"),
+        rs.getTimestamp("requested_at").toInstant().toString(),
         rs.getString("request_reason"),
         rs.getString("risk"),
-        rs.getString("status")
+        rs.getString("status"),
+        rs.getString("decided_by"),
+        rs.getTimestamp("decided_at") == null ? null : rs.getTimestamp("decided_at").toInstant().toString()
     );
 
     private final JdbcTemplate jdbc;
+    private final CityOutbox outbox;
 
-    public CityRepository(JdbcTemplate jdbc) {
+    public CityRepository(JdbcTemplate jdbc, CityOutbox outbox) {
         this.jdbc = jdbc;
+        this.outbox = outbox;
     }
 
     public List<Asset> assets() {
         return jdbc.query("select * from city_assets order by asset_id", ASSET_ROW_MAPPER);
+    }
+    public List<Asset> assetsPage(String after,int limit) {
+        return after == null ? jdbc.query("select * from city_assets order by asset_id fetch first ? rows only",ASSET_ROW_MAPPER,limit)
+            : jdbc.query("select * from city_assets where asset_id>? order by asset_id fetch first ? rows only",ASSET_ROW_MAPPER,after,limit);
     }
 
     public Asset asset(String id) {
@@ -105,7 +113,7 @@ public class CityRepository {
             asset.type(),
             asset.status(),
             asset.reading(),
-            asset.updatedAt(),
+            Timestamp.from(Instant.now()),
             asset.health(),
             id
         );
@@ -115,6 +123,10 @@ public class CityRepository {
 
     public List<Alert> alerts() {
         return jdbc.query("select * from city_alerts order by alert_id desc", ALERT_ROW_MAPPER);
+    }
+    public List<Alert> alertsPage(String after,int limit) {
+        return after == null ? jdbc.query("select * from city_alerts order by alert_id desc fetch first ? rows only",ALERT_ROW_MAPPER,limit)
+            : jdbc.query("select * from city_alerts where alert_id<? order by alert_id desc fetch first ? rows only",ALERT_ROW_MAPPER,after,limit);
     }
 
     public List<WorkOrder> workOrders() {
@@ -137,11 +149,13 @@ public class CityRepository {
         return jdbc.queryForObject("select count(*) from " + safeTable, Long.class);
     }
 
+    @Transactional
     public Approval requestCommand(String assetId, CommandRequest request) {
         String id = "APR-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         String requestedBy = request.requestedBy() == null || request.requestedBy().isBlank()
             ? "Local operator"
             : request.requestedBy();
+        Instant requestedAt=Instant.now();
         jdbc.update(
             "insert into command_approvals "
                 + "(approval_id, command, asset_id, requested_by, requested_at, request_reason, risk, status) "
@@ -150,14 +164,15 @@ public class CityRepository {
             request.command(),
             assetId,
             requestedBy,
-            "just now",
+            Timestamp.from(requestedAt),
             request.reason(),
             "Medium",
             "Pending"
         );
-        return new Approval(
-            id, request.command(), assetId, requestedBy, "just now", request.reason(), "Medium", "Pending"
-        );
+        Approval approval=new Approval(id,request.command(),assetId,requestedBy,requestedAt.toString(),
+            request.reason(),"Medium","Pending");
+        outbox.enqueue(outbox.operationsTopic(),id,Map.of("eventType","approval-created","approval",approval));
+        return approval;
     }
 
     @Transactional
@@ -180,7 +195,7 @@ public class CityRepository {
         try {
             jdbc.update(
                 "insert into sensor_events "
-                    + "(event_id, asset_id, reading, reading_value, reading_unit, operational_status, observed_at, received_at) values (?, ?, ?, ?, ?, ?, ?, ?)",
+                    + "(event_id, asset_id, reading, reading_value, reading_unit, operational_status, observed_at, received_at, department_code) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 event.eventId(),
                 event.assetId(),
                 String.format(java.util.Locale.ROOT, "%.2f %s", event.value(), event.unit()),
@@ -188,7 +203,8 @@ public class CityRepository {
                 event.unit(),
                 event.status(),
                 Timestamp.from(event.observedAt()),
-                Timestamp.from(Instant.now())
+                Timestamp.from(Instant.now()),
+                event.assetId().substring(0, 2)
             );
         } catch (DuplicateKeyException duplicate) {
             return Map.of("status", "duplicate", "eventId", event.eventId());
@@ -200,14 +216,61 @@ public class CityRepository {
             case "CRITICAL" -> "Critical";
             default -> event.status();
         };
-        jdbc.update(
-            "update city_assets set reading=?, status=?, updated_at=? where asset_id=?",
-            String.format(java.util.Locale.ROOT, "%.2f %s", event.value(), event.unit()),
-            assetStatus,
-            "just now",
-            event.assetId()
-        );
+        // Serialize snapshot transitions for this asset across API instances.
+        Asset current = jdbc.query("select * from city_assets where asset_id=? for update",
+            ASSET_ROW_MAPPER, event.assetId()).getFirst();
+        Timestamp last = jdbc.queryForObject("select last_observed_at from city_assets where asset_id=?",
+            Timestamp.class, event.assetId());
+        jdbc.update("update city_assets set last_received_at=systimestamp where asset_id=?",event.assetId());
+        if (last == null || !event.observedAt().isBefore(last.toInstant())) {
+            int health = switch (assetStatus) { case "Operational" -> 95; case "Warning" -> 65; default -> 30; };
+            jdbc.update("update city_assets set reading=?, status=?, updated_at=systimestamp, health=?, last_observed_at=? where asset_id=?",
+                String.format(java.util.Locale.ROOT, "%.2f %s", event.value(), event.unit()),
+                assetStatus, health, Timestamp.from(event.observedAt()), event.assetId());
+            if (!current.status().equals(assetStatus)) updateTelemetryAlert(current, assetStatus);
+        }
+        outbox.enqueue(outbox.telemetryTopic(), event.eventId(), event);
         return Map.of("status", "accepted", "eventId", event.eventId());
+    }
+
+    private void updateTelemetryAlert(Asset asset, String status) {
+        jdbc.update("update city_alerts set status='Resolved', resolved_at=systimestamp "
+            + "where asset_id=? and alert_id like 'TEL-%' and status='Open'", asset.id());
+        if (!status.equals("Operational")) {
+            String id="TEL-"+UUID.randomUUID().toString().substring(0, 8).toUpperCase(java.util.Locale.ROOT);
+            String severity=status.equals("Critical") ? "critical" : status.equals("Offline") ? "offline" : "warning";
+            jdbc.update("insert into city_alerts(alert_id,title,department,ward,severity,status,event_time,asset_id) "
+                + "values(?,?,?,?,?,'Open',systimestamp,?)", id, asset.name()+" reported "+status,
+                asset.department(), asset.ward(), severity, asset.id());
+        }
+        outbox.enqueue(outbox.operationsTopic(), asset.id(),
+            Map.of("eventType","asset-status-changed","assetId",asset.id(),"status",status));
+    }
+
+    @Transactional
+    public List<String> markOffline(Instant cutoff) {
+        List<Asset> stale=jdbc.query(
+            "select * from city_assets where status <> 'Offline' and coalesce(last_received_at,updated_at) < ? "
+            + "for update skip locked", ASSET_ROW_MAPPER, Timestamp.from(cutoff));
+        for (Asset asset:stale) {
+            jdbc.update("update city_assets set status='Offline',health=0,updated_at=systimestamp where asset_id=?",asset.id());
+            updateTelemetryAlert(asset,"Offline");
+        }
+        return stale.stream().map(Asset::id).toList();
+    }
+
+    @Transactional
+    public Approval decide(String id, String status, String actor) {
+        int changed=jdbc.update("update command_approvals set status=?, decided_by=?, decided_at=systimestamp "
+            + "where approval_id=? and status='Pending'", status, actor, id);
+        if (changed == 0) {
+            boolean exists=jdbc.queryForObject("select count(*) from command_approvals where approval_id=?", Integer.class, id)>0;
+            throw new org.springframework.web.server.ResponseStatusException(
+                exists ? org.springframework.http.HttpStatus.CONFLICT : org.springframework.http.HttpStatus.NOT_FOUND);
+        }
+        Approval approval=jdbc.queryForObject("select * from command_approvals where approval_id=?", APPROVAL_ROW_MAPPER, id);
+        outbox.enqueue(outbox.operationsTopic(), id, Map.of("eventType","approval-decided","approval",approval));
+        return approval;
     }
 
     private void deadLetter(SensorEvent event, String reason) {
@@ -236,5 +299,14 @@ public class CityRepository {
                 "receivedAt", rs.getTimestamp("received_at").toInstant().toString()
             )
         );
+    }
+    public List<Map<String,Object>> deadLettersPage(String after,int limit) {
+        String sql="select dead_letter_id,event_id,asset_id,reason,received_at from sensor_dead_letters "
+            +(after==null ? "" : "where dead_letter_id<? ")+"order by dead_letter_id desc fetch first ? rows only";
+        org.springframework.jdbc.core.RowMapper<Map<String,Object>> mapper=(rs,n)->Map.of(
+            "id",rs.getString(1),"eventId",java.util.Objects.toString(rs.getString(2),""),
+            "assetId",java.util.Objects.toString(rs.getString(3),""),"reason",rs.getString(4),
+            "receivedAt",rs.getTimestamp(5).toInstant().toString());
+        return after==null ? jdbc.query(sql,mapper,limit) : jdbc.query(sql,mapper,after,limit);
     }
 }

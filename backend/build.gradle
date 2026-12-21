@@ -18,6 +18,7 @@ dependencyManagement {
 group = 'city.aegis'
 version = '0.1.0'
 java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+sourceSets.main.java.srcDir 'shared/src/main/java'
 repositories { mavenCentral() }
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web'

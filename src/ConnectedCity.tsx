@@ -23,6 +23,8 @@ const departments = [
 type Code = typeof departments[number][0];
 type Target = {code:Code; mode:"manual"|"ai"; percent:number};
 type Reading = {eventId:string;assetId:string;value:number;unit:string;status:string;observedAt:string};
+type Approval = {id:string;command:string;asset:string;requestedBy:string;status:string;decidedBy?:string;decidedAt?:string};
+type Alert = {id:string;title:string;asset:string;severity:string;status:string;time:string};
 type MapId = "water"|"light"|"power"|"traffic"|"waste"|"air";
 const api = (import.meta.env.VITE_API_URL ?? "http://localhost:8080/api").replace(/\/$/,"");
 const mapIds: Record<MapId,Code> = {water:"WS",light:"SL",power:"EL",traffic:"TR",waste:"WM",air:"AQ"};
@@ -37,6 +39,9 @@ export default function ConnectedCity() {
  const [message,setMessage]=useState("Connecting to the city API…");
  const [suggestion,setSuggestion]=useState<{percent:number;reason:string}|null>(null);
  const [busy,setBusy]=useState(false);
+ const [approvals,setApprovals]=useState<Approval[]>([]);
+ const [alerts,setAlerts]=useState<Alert[]>([]);
+ const [actor,setActor]=useState("Local operator");
  const seen=useRef(new Set<string>());
  const draftDirty=useRef(false);
  const dept=departments.find(d=>d[0]===selected)!;
@@ -58,6 +63,10 @@ export default function ConnectedCity() {
     const [ts,rs]=await Promise.all([t.json(),r.json()]);
     if(!active)return;
     setTargets(ts);ingest(rs);setOnline(true);
+    const a=await fetch(api+"/approvals");
+    if(a.ok&&active)setApprovals(await a.json());
+    const alertsResponse=await fetch(api+"/alerts?limit=50");
+    if(alertsResponse.ok&&active)setAlerts(await alertsResponse.json());
     setMessage(m=>m.startsWith("Connecting")||m.startsWith("API unavailable")?"City API connected":m);
    }catch{if(active){setOnline(false);setMessage("API unavailable. Start Docker services to connect the city.");}}
   };
@@ -70,7 +79,16 @@ export default function ConnectedCity() {
    const url=new URL(api,window.location.href);url.pathname=url.pathname.replace(/\/api\/?$/,"")+"/ws/telemetry";url.protocol=url.protocol==="https:"?"wss:":"ws:";
    socket=new WebSocket(url.toString());
    socket.onopen=()=>active&&setLive(true);
-   socket.onmessage=e=>{if(!active)return;try{ingest([JSON.parse(e.data)]);}catch{/* Ignore malformed messages. */}};
+   socket.onmessage=e=>{if(!active)return;try{
+    const data=JSON.parse(e.data);
+    if((data.eventType==="approval-decided"||data.eventType==="approval-created")&&data.approval){
+     const approval=data.approval as Approval;
+     setApprovals(old=>[approval,...old.filter(a=>a.id!==approval.id)]);
+     setMessage(approval.id+" "+approval.status+" by "+approval.decidedBy);
+    }else if(data.eventType==="asset-status-changed"){
+     void fetch(api+"/alerts?limit=50").then(r=>r.ok?r.json():null).then(a=>{if(active&&a)setAlerts(a)}).catch(()=>{});
+    }else ingest([data]);
+   }catch{/* Ignore malformed messages. */}};
    socket.onclose=()=>{if(active){setLive(false);retry=setTimeout(connect,3000)}};
    socket.onerror=()=>socket?.close();
   };
@@ -92,6 +110,19 @@ export default function ConnectedCity() {
   setBusy(true);setSuggestion(null);
   try{const r=await fetch(api+"/simulation/suggestions/"+selected,{method:"POST"});if(!r.ok)throw Error();setSuggestion(await r.json());}
   catch{setMessage("LLM unavailable. Enable the backend AI provider and load a model in LM Studio.");}
+  finally{setBusy(false)}
+ }
+ async function decide(id:string,decision:"approve"|"reject"){
+  if(!actor.trim())return;
+  setBusy(true);
+  try{
+   const r=await fetch(api+"/approvals/"+id+"/"+decision,{method:"POST",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify({decidedBy:actor.trim()})});
+   if(!r.ok)throw Error();
+   const next:Approval=await r.json();
+   setApprovals(old=>[next,...old.filter(a=>a.id!==next.id)]);
+   setMessage(next.id+" "+next.status);
+  }catch{setMessage("Decision failed or the request was already decided.");}
   finally{setBusy(false)}
  }
  const reading=readings[selected];
@@ -139,6 +170,22 @@ export default function ConnectedCity() {
       <div className="map-footer">{reading?reading.observedAt:"No persisted reading yet"} · {reading?.unit??"—"}</div>
      </section>
      <section className="city-events"><div className="city-kicker">CONTROLLER STATUS</div><h2>Activity</h2><div className="event-list"><div><i/><span>{message}</span></div><div><i/><span>Targets apply to synthetic readings on the next batch.</span></div><div><i/><span>Adaptive AI uses bounded feedback. LLM suggestions require a separate apply action.</span></div></div></section>
+     <section className="city-sensors">
+      <div className="city-kicker">OPERATIONS</div><h2>Command approvals</h2>
+      <label className="decision-actor">Decision by <input value={actor} onChange={e=>setActor(e.target.value)} maxLength={120}/></label>
+      {approvals.slice(0,20).map(a=><div className="approval-row" key={a.id}>
+       <span><b>{a.command}</b><small>{a.id} · {a.asset} · {a.status}{a.decidedBy?" by "+a.decidedBy:""}</small></span>
+       {a.status==="Pending"&&<><button className="city-action" disabled={!online||busy||!actor.trim()} onClick={()=>void decide(a.id,"approve")}>Approve</button><button className="city-action" disabled={!online||busy||!actor.trim()} onClick={()=>void decide(a.id,"reject")}>Reject</button></>}
+      </div>)}
+      {!approvals.length&&<p className="empty-chart">No approvals available.</p>}
+     </section>
+     <section className="city-sensors">
+      <div className="city-kicker">TELEMETRY</div><h2>Operational alerts</h2>
+      {alerts.slice(0,10).map(a=><div className="approval-row" key={a.id}>
+       <span><b>{a.title}</b><small>{a.asset} · {a.severity} · {a.status} · {new Date(a.time).toLocaleString()}</small></span>
+      </div>)}
+      {!alerts.length&&<p className="empty-chart">No alerts available.</p>}
+     </section>
     </div>
    </div>
   </main>

@@ -30,16 +30,15 @@ public class TelemetryEventBus {
         this.searchEnabled = searchEnabled;
     }
 
-    public void publish(CityModels.SensorEvent event) {
-        try {
-            kafka.send(topic, event.eventId(), mapper.writeValueAsString(event));
-        } catch (JsonProcessingException error) {
-            throw new IllegalStateException("Could not serialize telemetry event", error);
-        }
-    }
-
-    @KafkaListener(topics = "${aegis.kafka.telemetry-topic:city.telemetry.v1}")
+    @KafkaListener(topics = "${aegis.kafka.telemetry-topic:city.telemetry.v1}", groupId = "${aegis.kafka.broadcast-group}",
+        properties = "auto.offset.reset=latest")
     public void consume(String payload) {
+        try {
+            CityModels.SensorEvent event=mapper.readValue(payload,CityModels.SensorEvent.class);
+            if (event.eventId()==null || event.assetId()==null) throw new IllegalArgumentException("Invalid telemetry message");
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalArgumentException("Invalid telemetry message",invalid);
+        }
         sockets.broadcast(payload);
         if (searchEnabled) {
             try {
@@ -51,5 +50,16 @@ public class TelemetryEventBus {
                 // Search indexing must not hold up live telemetry delivery.
             }
         }
+    }
+
+    @KafkaListener(topics = "${aegis.kafka.operations-topic:city.operations.v1}", groupId = "${aegis.kafka.broadcast-group}",
+        properties = "auto.offset.reset=latest")
+    public void consumeOperations(String payload) {
+        try {
+            if (!mapper.readTree(payload).hasNonNull("eventType")) throw new IllegalArgumentException("Invalid operations message");
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalArgumentException("Invalid operations message",invalid);
+        }
+        sockets.broadcast(payload);
     }
 }

@@ -9,7 +9,6 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Optional model advice for the fictional simulation. Applying it is a separate action. */
 @RestController
@@ -21,14 +20,14 @@ public class SimulationSuggestionController {
     private final SimulationControlService controls;
     private final CityRepository repository;
     private final ObjectMapper mapper;
-    private final JdbcTemplate jdbc;
+    private final SimulationQueryRepository queries;
     public SimulationSuggestionController(ChatClient.Builder builder, SimulationControlService controls,
-            CityRepository repository, ObjectMapper mapper, JdbcTemplate jdbc) {
+            CityRepository repository, ObjectMapper mapper, SimulationQueryRepository queries) {
         this.chat = builder.build();
         this.controls = controls;
         this.repository = repository;
         this.mapper = mapper;
-        this.jdbc = jdbc;
+        this.queries = queries;
     }
     public record Suggestion(double percent, String reason) {}
 
@@ -36,10 +35,7 @@ public class SimulationSuggestionController {
     public ResponseEntity<?> suggest(@PathVariable String code) {
         var target = controls.all().get(code);
         if (target == null) return ResponseEntity.notFound().build();
-        var recentAssets = jdbc.query(
-            "select asset_id from (select asset_id from sensor_events where substr(asset_id,1,2)=? "
-            + "order by observed_at desc, event_id desc) where rownum=1",
-            (rs, row) -> rs.getString(1), code);
+        var recentAssets = queries.latestAsset(code);
         var history = recentAssets.isEmpty() ? java.util.List.of()
             : repository.telemetryHistory(recentAssets.getFirst(), 20);
         try {

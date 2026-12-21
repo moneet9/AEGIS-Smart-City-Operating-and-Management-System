@@ -1,6 +1,7 @@
 package city.aegis.simulator;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import city.aegis.shared.Department;
 import com.fasterxml.jackson.core.type.TypeReference;
 import jakarta.annotation.PreDestroy;
 import java.net.URI;
@@ -32,25 +33,6 @@ import org.springframework.stereotype.Component;
 @Component
 public class ConcurrentSensorPublisher {
     private static final Logger log = LoggerFactory.getLogger(ConcurrentSensorPublisher.class);
-    private static final String[] CODES = {"AQ","WQ","NS","LP","PI","EL","WS","SL","GI","TR","VP","IN","WM","HE","WF","MS"};
-    private static final Map<String, Profile> PROFILES = Map.ofEntries(
-        Map.entry("AQ", new Profile("µg/m³", 18, 5, 1.3, 0.8, 0, 220, 0.93)),
-        Map.entry("WQ", new Profile("mg/L", 0.75, 0.12, 0.025, 0.025, 0, 2.5, 0.94)),
-        Map.entry("NS", new Profile("dB", 48, 9, 1, 3, 25, 120, 0.82)),
-        Map.entry("LP", new Profile("lux", 180, 130, 5, 35, 0, 1200, 0.91)),
-        Map.entry("PI", new Profile("ppm", 35, 12, 1, 2, 0, 500, 0.94)),
-        Map.entry("EL", new Profile("°C", 54, 6, 0.4, 1.2, 15, 110, 0.97)),
-        Map.entry("WS", new Profile("L/s", 52, 12, 1.5, 3, 0, 140, 0.90)),
-        Map.entry("SL", new Profile("W", 42, 7, 1, 2, 0, 90, 0.96)),
-        Map.entry("GI", new Profile("bar", 4.2, 0.25, 0.05, 0.08, 0, 10, 0.97)),
-        Map.entry("TR", new Profile("veh/min", 34, 25, 2, 6, 0, 220, 0.80)),
-        Map.entry("VP", new Profile("vehicles", 18, 15, 1, 4, 0, 120, 0.88)),
-        Map.entry("IN", new Profile("°C", 24, 3, 0.8, 0.8, -5, 80, 0.96)),
-        Map.entry("WM", new Profile("kg", 26, 20, 2, 5, 0, 240, 0.84)),
-        Map.entry("HE", new Profile("bpm", 76, 12, 1, 4, 35, 190, 0.92)),
-        Map.entry("WF", new Profile("mm/h", 0.6, 2.8, 0.5, 1.2, 0, 180, 0.80)),
-        Map.entry("MS", new Profile("kWh", 18, 7, 1, 2, 0, 100, 0.96))
-    );
     private final String apiUrl;
     private final int concurrency;
     private final int batchSize;
@@ -137,7 +119,7 @@ public class ConcurrentSensorPublisher {
 
     private void sendOne(Asset asset) {
         try {
-            Profile profile = PROFILES.get(asset.code);
+            Department profile = Department.fromCode(asset.code);
             Series state = series.computeIfAbsent(asset.id, ignored -> new Series(profile.baseline));
             Instant observedAt = Instant.now();
             Reading reading = generate(asset, profile, state, observedAt);
@@ -161,7 +143,7 @@ public class ConcurrentSensorPublisher {
         }
     }
 
-    private static Reading generate(Asset asset, Profile p, Series s, Instant now) {
+    private static Reading generate(Asset asset, Department p, Series s, Instant now) {
         ThreadLocalRandom random = ThreadLocalRandom.current();
         var time = now.atZone(ZoneId.of("Asia/Kolkata"));
         double hour = time.getHour() + time.getMinute() / 60.0;
@@ -191,8 +173,8 @@ public class ConcurrentSensorPublisher {
     }
 
     private static List<Asset> createAssets() {
-        List<Asset> result = new ArrayList<>(CODES.length * 24);
-        for (String code : CODES) for (int i = 1; i <= 24; i++) result.add(new Asset(code + "-" + String.format("%04d", i), code));
+        List<Asset> result = new ArrayList<>(Department.values().length * 24);
+        for (Department department : Department.values()) for (int i = 1; i <= 24; i++) result.add(new Asset(department.name() + "-" + String.format("%04d", i), department.name()));
         return List.copyOf(result);
     }
 
@@ -200,8 +182,6 @@ public class ConcurrentSensorPublisher {
     public void stop() { workers.shutdown(); }
 
     private enum State { NORMAL, WARNING, CRITICAL }
-    private record Profile(String unit, double baseline, double dailyAmplitude, double annualAmplitude,
-                           double noise, double minimum, double maximum, double persistence) {}
     private record Asset(String id, String code) {}
     private record Reading(double value, State state) {}
     private record SensorEvent(String eventId, String assetId, double value, String unit, String status, String observedAt) {}

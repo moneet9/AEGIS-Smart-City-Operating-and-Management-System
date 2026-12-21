@@ -15,38 +15,53 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 
 @RestController
 @RequestMapping("/api")
 public class CityController {
     private final CityService city;
-    private final TelemetryEventBus telemetry;
     private final TelemetryForecastService forecasts;
+    private final SimulationQueryRepository queries;
+    private final org.springframework.boot.actuate.health.HealthEndpoint healthEndpoint;
 
-    public CityController(CityService city, TelemetryEventBus telemetry, TelemetryForecastService forecasts) {
+    public CityController(CityService city, TelemetryForecastService forecasts, SimulationQueryRepository queries,
+            org.springframework.boot.actuate.health.HealthEndpoint healthEndpoint) {
         this.city = city;
-        this.telemetry = telemetry;
         this.forecasts = forecasts;
+        this.queries = queries;
+        this.healthEndpoint=healthEndpoint;
+    }
+    @GetMapping("/departments/summary")
+    public List<Map<String,Object>> summary() { return queries.departmentSummary(); }
+    @GetMapping("/sensors/events/replay/window")
+    public List<Map<String,Object>> replayWindow(@RequestParam Instant since,@RequestParam(defaultValue="100") int limit) {
+        return queries.replayWindow(since,pageSize(limit));
     }
 
     public record EventBody(String eventId, String assetId, double value, String unit, String status, Instant observedAt) {}
+    public record Decision(@NotBlank String decidedBy) {}
 
     @GetMapping("/health")
-    public Map<String, Object> health() {
-        return Map.of(
-            "status", "UP",
-            "assets", city.count("city_assets"),
-            "alerts", city.count("city_alerts"),
-            "workOrders", city.count("work_orders"),
-            "approvals", city.count("command_approvals"),
-            "acceptedSensorEvents", city.count("sensor_events"),
-            "deadLetterEvents", city.count("sensor_dead_letters")
-        );
+    public ResponseEntity<?> health() {
+        var health=healthEndpoint.health();
+        return ResponseEntity.status("UP".equals(health.getStatus().getCode()) ? 200 : 503).body(health);
+    }
+
+    @PostMapping("/approvals/{id}/approve")
+    public Approval approve(@PathVariable String id, @Valid @RequestBody Decision decision) {
+        return city.decide(id, "Approved", decision.decidedBy());
+    }
+
+    @PostMapping("/approvals/{id}/reject")
+    public Approval reject(@PathVariable String id, @Valid @RequestBody Decision decision) {
+        return city.decide(id, "Rejected", decision.decidedBy());
     }
 
     @GetMapping("/assets")
-    public List<Asset> assets() {
-        return city.assets();
+    public List<Asset> assets(@RequestParam(required=false) String after,@RequestParam(defaultValue="500") int limit) {
+        return city.assetsPage(after,pageSize(limit));
     }
 
     @GetMapping("/assets/{id}")
@@ -56,7 +71,7 @@ public class CityController {
     }
 
     @PutMapping("/assets/{id}")
-    public ResponseEntity<Asset> update(@PathVariable String id, @RequestBody Asset asset) {
+    public ResponseEntity<Asset> update(@PathVariable String id, @Valid @RequestBody Asset asset) {
         Asset pathAsset = new Asset(
             id,
             asset.name(),
@@ -69,13 +84,13 @@ public class CityController {
             asset.health()
         );
         return city.updateAsset(id, pathAsset)
-            ? ResponseEntity.ok(pathAsset)
+            ? ResponseEntity.ok(city.asset(id))
             : ResponseEntity.notFound().build();
     }
 
     @GetMapping("/alerts")
-    public List<Alert> alerts() {
-        return city.alerts();
+    public List<Alert> alerts(@RequestParam(required=false) String after,@RequestParam(defaultValue="500") int limit) {
+        return city.alertsPage(after,pageSize(limit));
     }
 
     @GetMapping("/work-orders")
@@ -109,7 +124,6 @@ public class CityController {
             body.eventId(), body.assetId(), body.value(), body.unit(), body.status(), body.observedAt()
         );
         Map<String, Object> result = city.accept(event);
-        if ("accepted".equals(result.get("status"))) telemetry.publish(event);
         HttpStatus status = "accepted".equals(result.get("status"))
             ? HttpStatus.ACCEPTED
             : HttpStatus.OK;
@@ -117,8 +131,9 @@ public class CityController {
     }
 
     @GetMapping("/sensors/events/replay")
-    public List<SensorEventRecord> replay(@RequestParam(required = false) Instant since) {
-        return city.replay(since == null ? Instant.EPOCH : since);
+    public List<SensorEventRecord> replay(@RequestParam(required=false) Instant since,
+            @RequestParam(required=false) String afterId,@RequestParam(defaultValue="500") int limit) {
+        return city.replayPage(since == null ? Instant.EPOCH : since, afterId == null ? "" : afterId,pageSize(limit));
     }
 
     @GetMapping("/assets/{id}/forecast")
@@ -134,7 +149,12 @@ public class CityController {
     }
 
     @GetMapping("/sensors/dead-letters")
-    public List<Map<String, Object>> deadLetters() {
-        return city.deadLetters();
+    public List<Map<String, Object>> deadLetters(@RequestParam(required=false) String after,
+            @RequestParam(defaultValue="500") int limit) {
+        return city.deadLettersPage(after,pageSize(limit));
+    }
+    private int pageSize(int limit) {
+        if (limit<1 || limit>1000) throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,"limit must be 1 to 1000");
+        return limit;
     }
 }

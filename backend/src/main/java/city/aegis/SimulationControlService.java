@@ -1,42 +1,69 @@
 package city.aegis;
 
+import city.aegis.shared.Department;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
-/** Targets for synthetic sensors only. State lasts for the API process lifetime. */
 @Service
 public class SimulationControlService {
     public record Target(String code, String mode, double percent) {}
-    private static final String[] CODES = {
-        "AQ","WQ","NS","LP","PI","EL","WS","SL","GI","TR","VP","IN","WM","HE","WF","MS"
-    };
-    private final Map<String, Target> targets = new LinkedHashMap<>();
+    private final Map<String, Target> local = new LinkedHashMap<>();
+    private final JdbcTemplate jdbc;
+    private boolean initialized;
 
+    // The no-argument constructor supports isolated unit tests.
     public SimulationControlService() {
-        for (String code : CODES) targets.put(code, new Target(code, "manual", 100));
+        this.jdbc=null;
+        for (Department d:Department.values()) local.put(d.name(),new Target(d.name(),"manual",100));
     }
-
-    public synchronized Map<String, Target> all() {
-        return Map.copyOf(targets);
+    @Autowired
+    public SimulationControlService(JdbcTemplate jdbc) {
+        this.jdbc=jdbc;
+        for (Department d:Department.values()) local.put(d.name(),new Target(d.name(),"manual",100));
     }
-
-    public synchronized Target update(String code, String mode, double percent) {
-        if (!targets.containsKey(code) || !("manual".equals(mode) || "ai".equals(mode))
-            || !Double.isFinite(percent) || percent < 0 || percent > 100) {
-            throw new IllegalArgumentException("Unknown department, mode or target");
+    private void initialize() {
+        if (jdbc == null || initialized) return;
+        for (Department d:Department.values()) {
+            try {
+                jdbc.update("insert into simulation_targets(department_code,control_mode,target_percent) values(?,'manual',100)",d.name());
+            } catch (DuplicateKeyException existing) {
+                // Another API instance or a prior run already created this target.
+            }
         }
-        Target next = new Target(code, mode, percent);
-        targets.put(code, next);
+        initialized=true;
+    }
+    public synchronized Map<String,Target> all() {
+        initialize();
+        if (jdbc == null) return Map.copyOf(local);
+        Map<String,Target> result=new LinkedHashMap<>();
+        jdbc.query("select department_code,control_mode,target_percent from simulation_targets",rs->{
+            Target t=new Target(rs.getString(1),rs.getString(2),rs.getDouble(3));
+            result.put(t.code(),t);
+        });
+        return Map.copyOf(result);
+    }
+    public synchronized Target update(String code,String mode,double percent) {
+        Department.fromCode(code);
+        if (!("manual".equals(mode)||"ai".equals(mode)) || !Double.isFinite(percent) || percent<0 || percent>100)
+            throw new IllegalArgumentException("Invalid mode or target");
+        initialize();
+        Target next=new Target(code,mode,Math.round(percent*10000)/10000.0);
+        if (jdbc == null) local.put(code,next);
+        else jdbc.update("update simulation_targets set control_mode=?,target_percent=?,updated_at=systimestamp where department_code=?",
+            mode,next.percent(),code);
         return next;
     }
-
-    /** Bounded feedback controller for synthetic output, using observed target error. */
-    public synchronized void adjust(String code, double observedPercent) {
-        Target current = targets.get(code);
-        if (current == null || !current.mode().equals("ai") || !Double.isFinite(observedPercent)) return;
-        double error = 75 - observedPercent;
-        double next = Math.max(0, Math.min(100, current.percent() + Math.max(-3, Math.min(3, error * .15))));
-        targets.put(code, new Target(code, "ai", next));
+    public synchronized void adjust(String code,double observedPercent) {
+        Target current=all().get(code);
+        if (current==null || !current.mode().equals("ai") || !Double.isFinite(observedPercent)) return;
+        double next=Math.max(0,Math.min(100,current.percent()+Math.max(-3,Math.min(3,(75-observedPercent)*.15))));
+        next=Math.round(next*10000)/10000.0;
+        if (jdbc==null) local.put(code,new Target(code,"ai",next));
+        else jdbc.update("update simulation_targets set target_percent=?,updated_at=systimestamp "
+            +"where department_code=? and control_mode='ai' and target_percent=?",next,code,current.percent());
     }
 }
