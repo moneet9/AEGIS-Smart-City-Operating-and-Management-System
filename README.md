@@ -85,6 +85,22 @@ docker-compose down
 
 Database files persist in the `oracle-data` Docker volume. To reset the database and remove its stored data, run `docker-compose down -v`.
 
+## Deploy the city API to external Tomcat (no Docker)
+
+The API is packaged as a WAR for an external servlet container while retaining the executable JAR build. Use Java 21 and Tomcat 10.1 (Jakarta Servlet 6). Spring Boot WAR deployment requires `SpringBootServletInitializer` and the embedded Tomcat dependency marked as provided; this project configures both. See [Spring Boot traditional deployment](https://docs.spring.io/spring-boot/3.5/how-to/deployment/traditional-deployment.html) and [Tomcat 10.1 documentation](https://tomcat.apache.org/tomcat-10.1-doc/).
+
+You still need reachable Oracle, Redis, and Kafka services. Set connection values as environment variables so credentials stay outside the WAR. On Windows, add `set "DB_URL=jdbc:oracle:thin:@//db-host:1521/FREEPDB1"`, `set "DB_USER=AEGIS"`, `set "DB_PASSWORD=..."`, `set "REDIS_HOST=..."`, and `set "KAFKA_BOOTSTRAP_SERVERS=host:9092"` to Tomcat’s `bin/setenv.bat`; on Linux, set the same variables in `bin/setenv.sh`.
+
+Build the API WAR and standalone simulator JAR from `backend`:
+
+```powershell
+gradle :bootWar :sensor-simulator:bootJar
+```
+
+Copy `backend/build/libs/aegis.war` to Tomcat’s `webapps` directory and start Tomcat. The application context is `/aegis`; check `http://localhost:8080/aegis/actuator/health` and open `http://localhost:8080/aegis/swagger-ui/index.html`. The simulator is a separate non-web Spring application. Run `sensor-simulator/build/libs/sensor-simulator.jar` as a background service with `API_URL=http://localhost:8080/aegis` and the simulator settings, managed by Windows Service Wrapper or systemd.
+
+The React dashboard is a separate static frontend. After its Vite build works, copy the generated files into Tomcat’s `webapps/ROOT` (or host them on a static web server) and set `VITE_API_URL` to `/aegis/api` before building. This checkout’s Vite config imports a missing `.figma/make/site.json`, so resolve that project-file issue before producing the frontend bundle.
+
 ### Local credentials
 
 Compose includes development credentials for local use. To override them, copy `.env.example` to `.env` and change both passwords before starting the services. Do not use the example credentials outside a local environment.

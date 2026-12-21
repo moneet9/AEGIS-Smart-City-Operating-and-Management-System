@@ -1,12 +1,14 @@
 package city.aegis.simulator;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.type.TypeReference;
 import jakarta.annotation.PreDestroy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Instant;
+import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
@@ -60,6 +62,8 @@ public class ConcurrentSensorPublisher {
     private final LongAdder failures = new LongAdder();
     private final List<Asset> assets = createAssets();
     private final ConcurrentHashMap<String, Series> series = new ConcurrentHashMap<>();
+    private volatile Map<String, Target> targets = Map.of();
+    private record Target(String code, String mode, double percent) {}
 
     public ConcurrentSensorPublisher(@Value("${simulator.api-url}") String apiUrl,
                                      @Value("${simulator.concurrency}") int concurrency,
@@ -76,6 +80,7 @@ public class ConcurrentSensorPublisher {
     public void publishBatch() {
         if (!batchRunning.compareAndSet(false, true)) return;
         try {
+            refreshTargets();
             List<Asset> batch = new ArrayList<>(assets);
             java.util.Collections.shuffle(batch);
             int count = Math.min(batchSize, batch.size());
@@ -107,14 +112,43 @@ public class ConcurrentSensorPublisher {
         }
     }
 
+    private void refreshTargets() {
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(apiUrl + "/api/simulation/targets"))
+                .timeout(Duration.ofSeconds(5)).GET().build();
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) return;
+            Map<String, Target> next = mapper.readValue(response.body(), new TypeReference<Map<String, Target>>() {});
+            // The API owns target state. Run the bounded feedback step for AI departments.
+            var adjusted = new java.util.HashMap<>(next);
+            for (Target target : next.values()) {
+                if (!"ai".equals(target.mode())) continue;
+                HttpRequest optimize = HttpRequest.newBuilder(URI.create(apiUrl + "/api/simulation/targets/" + target.code() + "/optimize"))
+                    .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.noBody()).build();
+                HttpResponse<String> result = client.send(optimize, HttpResponse.BodyHandlers.ofString());
+                if (result.statusCode() == 200) adjusted.put(target.code(), mapper.readValue(result.body(), Target.class));
+            }
+            targets = Map.copyOf(adjusted);
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            log.debug("Simulation target refresh failed: {}", failure.getMessage());
+        }
+    }
+
     private void sendOne(Asset asset) {
         try {
             Profile profile = PROFILES.get(asset.code);
             Series state = series.computeIfAbsent(asset.id, ignored -> new Series(profile.baseline));
             Instant observedAt = Instant.now();
             Reading reading = generate(asset, profile, state, observedAt);
+            Target target = targets.get(asset.code);
+            double percent = target == null ? 100 : Math.max(0, Math.min(100, target.percent()));
+            // Zero is immediate. Other targets converge over successive sensor cycles.
+            state.scale = percent == 0 ? 0 : state.scale + (percent / 100.0 - state.scale) * .55;
+            double value = reading.value * state.scale;
+            State status = percent == 0 ? State.NORMAL : reading.state;
             var event = new SensorEvent(UUID.randomUUID().toString(), asset.id,
-                reading.value, profile.unit, reading.state.name(), observedAt.toString());
+                value, profile.unit, status.name(), observedAt.toString());
             HttpRequest request = HttpRequest.newBuilder(URI.create(apiUrl + "/api/sensors/events"))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(event)))
@@ -174,6 +208,7 @@ public class ConcurrentSensorPublisher {
     private static final class Series {
         private volatile double value;
         private volatile State state = State.NORMAL;
+        private volatile double scale = 1;
         private Series(double initial) { value = initial; }
     }
 }

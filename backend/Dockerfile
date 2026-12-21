@@ -5,9 +5,9 @@ RUN gradle clean build --no-daemon
 
 FROM eclipse-temurin:21-jre-alpine AS city-api
 WORKDIR /app
-COPY --from=build /workspace/build/libs/city-api.jar /app/app.jar
+COPY --from=build /workspace/build/libs/aegis.war /app/app.war
 EXPOSE 8080
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.war"]
 
 FROM eclipse-temurin:21-jre-alpine AS sensor-simulator
 WORKDIR /app

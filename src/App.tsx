@@ -309,7 +309,8 @@ export default function App() {
   useEffect(()=>{
     if(!authenticated)return;
     const api = new URL(import.meta.env.VITE_API_URL ?? "http://localhost:8080/api", window.location.href);
-    const socket = new WebSocket(`${api.protocol === "https:" ? "wss:" : "ws:"}//${api.host}/ws/telemetry`);
+    const socketPath=`${api.pathname.replace(/\/api\/?$/,"")}/ws/telemetry`;
+    const socket = new WebSocket(`${api.protocol === "https:" ? "wss:" : "ws:"}//${api.host}${socketPath}`);
     socket.onopen=()=>setRealtimeStatus("Live feed connected");
     socket.onclose=()=>setRealtimeStatus("Live feed disconnected");
     socket.onerror=()=>setRealtimeStatus("Live feed unavailable");

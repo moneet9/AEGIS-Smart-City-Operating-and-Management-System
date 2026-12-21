@@ -56,7 +56,7 @@ public class TelemetryForecastService {
             squaredError += residual * residual;
         }
         double residualStdDev = Math.sqrt(squaredError / Math.max(1, x.length - 2));
-        double stepMillis = medianIntervalMillis(history);
+        long stepMillis = medianIntervalMillis(history);
         Instant lastTime = history.getLast().observedAt();
         List<ForecastPoint> points = new ArrayList<>(horizon);
         for (int i = 1; i <= horizon; i++) {
