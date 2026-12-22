@@ -1,194 +1,108 @@
 package city.aegis.simulator;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import city.aegis.shared.Department;
+import city.aegis.simulator.engine.*;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.time.Instant;
+import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
-import java.time.ZoneId;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.LongAdder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-/** Asset-aware Seasonal Markov Autoregressive (ASMA) synthetic telemetry publisher. */
 @Component
 public class ConcurrentSensorPublisher {
-    private static final Logger log = LoggerFactory.getLogger(ConcurrentSensorPublisher.class);
+    private static final Logger log=LoggerFactory.getLogger(ConcurrentSensorPublisher.class);
+    private record Target(String code,String mode,double percent) {}
     private final String apiUrl;
-    private final int concurrency;
     private final int batchSize;
+    private final long intervalMs;
     private final ObjectMapper mapper;
-    private final HttpClient client = HttpClient.newHttpClient();
-    private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
-    private final AtomicBoolean batchRunning = new AtomicBoolean();
-    private final LongAdder sent = new LongAdder();
-    private final LongAdder failures = new LongAdder();
-    private final List<Asset> assets = createAssets();
-    private final ConcurrentHashMap<String, Series> series = new ConcurrentHashMap<>();
-    private volatile Map<String, Target> targets = Map.of();
-    private record Target(String code, String mode, double percent) {}
+    private final HttpClient client=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final List<SimulationEngine.Asset> assets=SimulationEngine.assets();
+    private final SimulationEngine engine;
+    private final TruthCsv truth;
+    private final SimulationClock virtualClock;
+    private List<Map<String,Object>> pending=List.of();
+    private int cursor;
 
-    public ConcurrentSensorPublisher(@Value("${simulator.api-url}") String apiUrl,
-                                     @Value("${simulator.concurrency}") int concurrency,
-                                     @Value("${simulator.batch-size}") int batchSize,
-                                     ObjectMapper mapper) {
-        if (concurrency < 1 || batchSize < 1) throw new IllegalArgumentException("Simulator concurrency and batch size must be positive");
-        this.apiUrl = apiUrl;
-        this.concurrency = concurrency;
-        this.batchSize = batchSize;
-        this.mapper = mapper;
+    public ConcurrentSensorPublisher(Environment env,ObjectMapper mapper) {
+        this.mapper=mapper;
+        apiUrl=env.getProperty("simulator.api-url","http://localhost:8080").replaceAll("/$","");
+        batchSize=env.getProperty("simulator.batch-size",Integer.class,100);
+        intervalMs=env.getProperty("simulator.interval-ms",Long.class,10000L);
+        if(batchSize<1 || batchSize>384 || intervalMs<1) throw new IllegalArgumentException("Invalid batch size or interval");
+        String start=env.getProperty("simulator.start-instant","");
+        virtualClock=start.isBlank()?null:new SimulationClock(Instant.parse(start));
+        Clock clock=virtualClock==null?Clock.systemUTC():virtualClock;
+        var config=new SimulationEngine.Config(
+            env.getProperty("simulator.seed",Long.class,42L),
+            env.getProperty("simulator.tau-seconds",Double.class,120.0),
+            env.getProperty("simulator.scale-tau-seconds",Double.class,30.0),
+            env.getProperty("simulator.dwell-seconds",Double.class,20.0),
+            env.getProperty("simulator.incident-rate-per-hour",Double.class,.12),
+            env.getProperty("simulator.fault-rate-per-hour",Double.class,.08),
+            env.getProperty("simulator.ward-rate-per-hour",Double.class,.3),
+            env.getProperty("simulator.dropout-seconds",Long.class,1200L));
+        truth=new TruthCsv(Path.of(env.getProperty("simulator.truth-path","data/simulation-truth.csv")));
+        engine=new SimulationEngine(config,clock,truth,new FaultDistribution(
+            env.getProperty("simulator.fault-weights",FaultDistribution.DEFAULT)));
     }
 
-    @Scheduled(fixedDelayString = "${simulator.interval-ms}", initialDelay = 5000)
-    public void publishBatch() {
-        if (!batchRunning.compareAndSet(false, true)) return;
+    @Scheduled(fixedDelayString="${simulator.interval-ms}",initialDelay=5000)
+    public synchronized void publishBatch() {
         try {
-            refreshTargets();
-            List<Asset> batch = new ArrayList<>(assets);
-            java.util.Collections.shuffle(batch);
-            int count = Math.min(batchSize, batch.size());
-            Semaphore permits = new Semaphore(concurrency);
-            CountDownLatch finished = new CountDownLatch(count);
-            for (int i = 0; i < count; i++) {
-                Asset asset = batch.get(i);
-                workers.submit(() -> {
-                    boolean acquired = false;
-                    try {
-                        permits.acquire();
-                        acquired = true;
-                        sendOne(asset);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        failures.increment();
-                    } finally {
-                        if (acquired) permits.release();
-                        finished.countDown();
-                    }
-                });
+            if(pending.isEmpty()) {
+                Map<String,Target> targets=targets();
+                var cycle=engine.beginCycle();
+                List<Map<String,Object>> events=new ArrayList<>();
+                for(int i=0;i<batchSize;i++) {
+                    var asset=assets.get(cursor);
+                    Target target=targets.get(asset.department().name());
+                    events.addAll(engine.sample(asset,cycle,target==null?100:target.percent()));
+                    cursor=(cursor+1)%assets.size();
+                }
+                pending=List.copyOf(events);
+                if(virtualClock!=null) virtualClock.advance(Duration.ofMillis(intervalMs));
             }
-            finished.await();
-            log.info("Published ASMA sensor batch: size={}, concurrency={}, accepted={}, failures={}, modeledAssets={}", count, concurrency, sent.sum(), failures.sum(), assets.size());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
-            batchRunning.set(false);
+            if(pending.isEmpty()) return;
+            var request=HttpRequest.newBuilder(URI.create(apiUrl+"/api/sensors/events/batch"))
+                .timeout(Duration.ofSeconds(60)).header("Content-Type","application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(Map.of("events",pending)))).build();
+            var response=client.send(request,HttpResponse.BodyHandlers.ofString());
+            if(response.statusCode()/100!=2) throw new IllegalStateException("Batch HTTP "+response.statusCode());
+            log.info("Sensor batch result {}",response.body());
+            pending=List.of();
+        } catch(Exception failure) {
+            if(failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            log.warn("Sensor batch unavailable; retaining pending events for retry: {}",failure.getMessage());
         }
     }
-
-    private void refreshTargets() {
-        try {
-            HttpRequest request = HttpRequest.newBuilder(URI.create(apiUrl + "/api/simulation/targets"))
-                .timeout(Duration.ofSeconds(5)).GET().build();
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) return;
-            Map<String, Target> next = mapper.readValue(response.body(), new TypeReference<Map<String, Target>>() {});
-            // The API owns target state. Run the bounded feedback step for AI departments.
-            var adjusted = new java.util.HashMap<>(next);
-            for (Target target : next.values()) {
-                if (!"ai".equals(target.mode())) continue;
-                HttpRequest optimize = HttpRequest.newBuilder(URI.create(apiUrl + "/api/simulation/targets/" + target.code() + "/optimize"))
-                    .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.noBody()).build();
-                HttpResponse<String> result = client.send(optimize, HttpResponse.BodyHandlers.ofString());
-                if (result.statusCode() == 200) adjusted.put(target.code(), mapper.readValue(result.body(), Target.class));
-            }
-            targets = Map.copyOf(adjusted);
-        } catch (Exception failure) {
-            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
-            log.debug("Simulation target refresh failed: {}", failure.getMessage());
+    private Map<String,Target> targets() throws Exception {
+        var request=HttpRequest.newBuilder(URI.create(apiUrl+"/api/simulation/targets"))
+            .timeout(Duration.ofSeconds(5)).GET().build();
+        var response=client.send(request,HttpResponse.BodyHandlers.ofString());
+        if(response.statusCode()!=200) throw new IllegalStateException("Target API unavailable");
+        Map<String,Target> result=mapper.readValue(response.body(),new TypeReference<Map<String,Target>>(){});
+        for(Target t:List.copyOf(result.values())) {
+            if(!"ai".equals(t.mode())) continue;
+            var optimize=HttpRequest.newBuilder(URI.create(apiUrl+"/api/simulation/targets/"+t.code()+"/optimize"))
+                .timeout(Duration.ofSeconds(5)).POST(HttpRequest.BodyPublishers.noBody()).build();
+            var updated=client.send(optimize,HttpResponse.BodyHandlers.ofString());
+            if(updated.statusCode()==200) result.put(t.code(),mapper.readValue(updated.body(),Target.class));
         }
+        return result;
     }
-
-    private void sendOne(Asset asset) {
-        try {
-            Department profile = Department.fromCode(asset.code);
-            Series state = series.computeIfAbsent(asset.id, ignored -> new Series(profile.baseline));
-            Instant observedAt = Instant.now();
-            Reading reading = generate(asset, profile, state, observedAt);
-            Target target = targets.get(asset.code);
-            double percent = target == null ? 100 : Math.max(0, Math.min(100, target.percent()));
-            // Zero is immediate. Other targets converge over successive sensor cycles.
-            state.scale = percent == 0 ? 0 : state.scale + (percent / 100.0 - state.scale) * .55;
-            double value = reading.value * state.scale;
-            State status = percent == 0 ? State.NORMAL : reading.state;
-            var event = new SensorEvent(UUID.randomUUID().toString(), asset.id,
-                value, profile.unit, status.name(), observedAt.toString());
-            HttpRequest request = HttpRequest.newBuilder(URI.create(apiUrl + "/api/sensors/events"))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(event)))
-                .build();
-            HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
-            if (response.statusCode() == 202) sent.increment(); else failures.increment();
-        } catch (Exception e) {
-            failures.increment();
-            log.debug("ASMA event publish failed for asset {}: {}", asset.id, e.getMessage());
-        }
-    }
-
-    private static Reading generate(Asset asset, Department p, Series s, Instant now) {
-        ThreadLocalRandom random = ThreadLocalRandom.current();
-        var time = now.atZone(ZoneId.of("Asia/Kolkata"));
-        double hour = time.getHour() + time.getMinute() / 60.0;
-        double daily = Math.sin((hour - 8) * 2 * Math.PI / 24.0);
-        double annual = Math.cos((time.getDayOfYear() - 200) * 2 * Math.PI / 365.2425);
-        double seasonalMean = p.baseline + p.dailyAmplitude * daily + p.annualAmplitude * annual;
-        s.state = nextState(s.state, random);
-        double stateShift = switch (s.state) { case NORMAL -> 0; case WARNING -> p.noise * 2.2; case CRITICAL -> p.noise * 5.0; };
-        // Stable asset-specific calibration prevents every sensor sharing one identical baseline.
-        double calibration = ((Math.floorMod(asset.id.hashCode(), 101) / 100.0) - 0.5) * p.noise;
-        double innovation = random.nextGaussian() * p.noise * (s.state == State.NORMAL ? 0.75 : 1.25);
-        double value = seasonalMean + calibration + stateShift + p.persistence * (s.value - seasonalMean) + innovation;
-        if (s.state == State.CRITICAL && random.nextDouble() < 0.012) value += random.nextDouble(2.5, 5.0) * p.noise;
-        // Count and flow sensors are nonnegative; ranges also keep rare faults physically bounded.
-        value = Math.max(p.minimum, Math.min(p.maximum, value));
-        s.value = value;
-        return new Reading(value, s.state);
-    }
-
-    private static State nextState(State current, ThreadLocalRandom r) {
-        double x = r.nextDouble();
-        return switch (current) {
-            case NORMAL -> x < 0.998 ? State.NORMAL : x < 0.9998 ? State.WARNING : State.CRITICAL;
-            case WARNING -> x < 0.12 ? State.NORMAL : x < 0.96 ? State.WARNING : State.CRITICAL;
-            case CRITICAL -> x < 0.03 ? State.NORMAL : x < 0.25 ? State.WARNING : State.CRITICAL;
-        };
-    }
-
-    private static List<Asset> createAssets() {
-        List<Asset> result = new ArrayList<>(Department.values().length * 24);
-        for (Department department : Department.values()) for (int i = 1; i <= 24; i++) result.add(new Asset(department.name() + "-" + String.format("%04d", i), department.name()));
-        return List.copyOf(result);
-    }
-
-    @PreDestroy
-    public void stop() { workers.shutdown(); }
-
-    private enum State { NORMAL, WARNING, CRITICAL }
-    private record Asset(String id, String code) {}
-    private record Reading(double value, State state) {}
-    private record SensorEvent(String eventId, String assetId, double value, String unit, String status, String observedAt) {}
-    private static final class Series {
-        private volatile double value;
-        private volatile State state = State.NORMAL;
-        private volatile double scale = 1;
-        private Series(double initial) { value = initial; }
-    }
+    @PreDestroy public void stop() { truth.close(); }
 }

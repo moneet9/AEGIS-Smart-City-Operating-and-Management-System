@@ -9,7 +9,7 @@ public enum Department {
     NS("noise", "Noise meter", "Acoustic node", "dB", 48,9,1,3,25,120,.82),
     LP("light-pollution", "Sky sensor", "Lux meter", "lux", 180,130,5,35,0,1200,.91),
     PI("pollution", "Composite node", "Emission sensor", "ppm", 35,12,1,2,0,500,.94),
-    EL("electricity", "Transformer", "Feeder", "°C", 54,6,.4,1.2,15,110,.97),
+    EL("electricity", "Transformer temperature", "Feeder load", "MW", 54,6,.4,1.2,15,110,.97),
     WS("water-supply", "Pumping station", "Flow meter", "L/s", 52,12,1.5,3,0,140,.90),
     SL("street-lighting", "LED luminaire", "Controller", "W", 42,7,1,2,0,90,.96),
     GI("gas-industry", "Gas detector", "Stack monitor", "bar", 4.2,.25,.05,.08,0,10,.97),

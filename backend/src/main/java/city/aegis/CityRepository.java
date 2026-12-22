@@ -8,6 +8,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Set;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -175,6 +180,87 @@ public class CityRepository {
         return approval;
     }
 
+    private record LockedAsset(Asset asset,Instant observed) {}
+
+    @Transactional
+    public BatchIngestionService.Result acceptBatch(List<SensorEvent> input,List<BatchIngestionService.Rejection> invalid) {
+        List<BatchIngestionService.Rejection> rejected=new ArrayList<>(invalid);
+        if(input.isEmpty()) {
+            recordRejections(rejected);
+            return new BatchIngestionService.Result(new BatchIngestionService.Counts(0,0,rejected.size()),Set.of());
+        }
+        String[] assetIds=input.stream().map(SensorEvent::assetId).distinct().sorted().toArray(String[]::new);
+        String placeholders=String.join(",",Collections.nCopies(assetIds.length,"?"));
+        List<LockedAsset> locked=jdbc.query(
+            "select * from city_assets where asset_id in ("+placeholders+") order by asset_id for update",
+            (rs,n)->new LockedAsset(ASSET_ROW_MAPPER.mapRow(rs,n),
+                rs.getTimestamp("last_observed_at")==null?null:rs.getTimestamp("last_observed_at").toInstant()),
+            (Object[])assetIds);
+        Map<String,Asset> snapshots=new HashMap<>();
+        Map<String,Instant> times=new HashMap<>();
+        for(var row:locked) { snapshots.put(row.asset().id(),row.asset()); times.put(row.asset().id(),row.observed()); }
+        String[] eventIds=input.stream().map(SensorEvent::eventId).distinct().toArray(String[]::new);
+        Set<String> existing=new HashSet<>(jdbc.query(
+            "select event_id from sensor_events where event_id in ("+String.join(",",Collections.nCopies(eventIds.length,"?"))+")",
+            (rs,n)->rs.getString(1),(Object[])eventIds));
+        Map<String,SensorEvent> accepted=new LinkedHashMap<>();
+        int duplicates=0;
+        for(var e:input) {
+            if(!snapshots.containsKey(e.assetId())) {
+                rejected.add(new BatchIngestionService.Rejection(e.eventId(),e.assetId(),"Unknown asset"));
+            } else if(existing.contains(e.eventId()) || accepted.putIfAbsent(e.eventId(),e)!=null) duplicates++;
+        }
+        List<SensorEvent> ordered=accepted.values().stream()
+            .sorted(java.util.Comparator.comparing(SensorEvent::observedAt).thenComparing(SensorEvent::eventId)).toList();
+        if(!ordered.isEmpty()) jdbc.batchUpdate(
+            "insert into sensor_events(event_id,asset_id,reading,reading_value,reading_unit,operational_status,observed_at,received_at,department_code) "
+            +"values(?,?,?,?,?,?,?,?,?)",ordered.stream().map(e->new Object[]{e.eventId(),e.assetId(),
+                formatReading(e),e.value(),e.unit(),e.status(),Timestamp.from(e.observedAt()),Timestamp.from(Instant.now()),
+                e.assetId().substring(0,2)}).toList());
+        Map<String,SensorEvent> latest=new HashMap<>();
+        Set<String> received=new HashSet<>();
+        for(var e:ordered) {
+            received.add(e.assetId());
+            Asset old=snapshots.get(e.assetId());
+            Instant last=times.get(e.assetId());
+            if(last==null || !e.observedAt().isBefore(last)) {
+                String status=assetStatus(e.status());
+                if(!old.status().equals(status)) updateTelemetryAlert(old,status);
+                snapshots.put(e.assetId(),new Asset(old.id(),old.name(),old.department(),old.ward(),old.type(),
+                    status,formatReading(e),old.updatedAt(),healthFor(status)));
+                times.put(e.assetId(),e.observedAt());
+                latest.put(e.assetId(),e);
+            }
+            outbox.enqueue(outbox.telemetryTopic(),e.eventId(),e);
+        }
+        if(!latest.isEmpty()) jdbc.batchUpdate(
+            "update city_assets set reading=?,status=?,health=?,last_observed_at=?,updated_at=systimestamp,last_received_at=systimestamp where asset_id=?",
+            latest.values().stream().map(e->new Object[]{formatReading(e),assetStatus(e.status()),healthFor(assetStatus(e.status())),
+                Timestamp.from(e.observedAt()),e.assetId()}).toList());
+        var lateOnly=received.stream().filter(id->!latest.containsKey(id)).toList();
+        if(!lateOnly.isEmpty()) jdbc.batchUpdate("update city_assets set last_received_at=systimestamp where asset_id=?",
+            lateOnly.stream().map(id->new Object[]{id}).toList());
+        recordRejections(rejected);
+        return new BatchIngestionService.Result(new BatchIngestionService.Counts(ordered.size(),duplicates,rejected.size()),received);
+    }
+    private static String formatReading(SensorEvent e) {
+        return String.format(java.util.Locale.ROOT,"%.2f %s",e.value(),e.unit());
+    }
+    private static String assetStatus(String status) {
+        return switch(status.toUpperCase(java.util.Locale.ROOT)) {
+            case "NORMAL" -> "Operational"; case "WARNING" -> "Warning"; default -> "Critical";
+        };
+    }
+    private static int healthFor(String status) {
+        return switch(status) { case "Operational" -> 95; case "Warning" -> 65; default -> 30; };
+    }
+    @Transactional
+    public void recordRejections(List<BatchIngestionService.Rejection> rejected) {
+        if(rejected.isEmpty()) return;
+        jdbc.batchUpdate("insert into sensor_dead_letters(dead_letter_id,event_id,asset_id,reason,received_at) values(?,?,?,?,systimestamp)",
+            rejected.stream().map(r->new Object[]{UUID.randomUUID().toString(),r.eventId(),r.assetId(),r.reason()}).toList());
+    }
+
     @Transactional
     public Map<String, Object> accept(SensorEvent event) {
         if (event.eventId() == null || event.eventId().isBlank()
@@ -187,7 +273,8 @@ public class CityRepository {
             return Map.of("status", "dead-lettered", "reason", "invalid event");
         }
 
-        if (asset(event.assetId()) == null) {
+        List<Asset> locked=jdbc.query("select * from city_assets where asset_id=? for update",ASSET_ROW_MAPPER,event.assetId());
+        if (locked.isEmpty()) {
             deadLetter(event, "unknown asset");
             return Map.of("status", "dead-lettered", "reason", "unknown asset");
         }
@@ -217,8 +304,7 @@ public class CityRepository {
             default -> event.status();
         };
         // Serialize snapshot transitions for this asset across API instances.
-        Asset current = jdbc.query("select * from city_assets where asset_id=? for update",
-            ASSET_ROW_MAPPER, event.assetId()).getFirst();
+        Asset current = locked.getFirst();
         Timestamp last = jdbc.queryForObject("select last_observed_at from city_assets where asset_id=?",
             Timestamp.class, event.assetId());
         jdbc.update("update city_assets set last_received_at=systimestamp where asset_id=?",event.assetId());

@@ -26,11 +26,17 @@ public class SimulationQueryRepository {
         return result;
     }
     public List<Double> recentValues(String code) {
-        return jdbc.query(
-            "select reading_value from (select reading_value from sensor_events "
+        record Point(double value,String unit) {}
+        List<Point> points=jdbc.query(
+            "select reading_value,reading_unit from (select reading_value,reading_unit from sensor_events "
             + "where department_code=? and reading_value is not null "
-            + "order by observed_at desc, event_id desc) where rownum <= 8",
-            (rs, row) -> rs.getDouble(1), code);
+            + "order by observed_at desc, event_id desc) where rownum <= 32",
+            (rs,row)->new Point(rs.getDouble(1),rs.getString(2)),code);
+        if(points.isEmpty()) return List.of();
+        String unit=points.getFirst().unit();
+        return points.stream().filter(p->java.util.Objects.equals(unit,p.unit())).limit(8)
+            // Normalize flood depth to the WF rainfall baseline for the demo controller.
+            .map(p->code.equals("WF") && "m".equals(unit) ? p.value()*1.5 : p.value()).toList();
     }
     public List<String> latestAsset(String code) {
         return jdbc.query(

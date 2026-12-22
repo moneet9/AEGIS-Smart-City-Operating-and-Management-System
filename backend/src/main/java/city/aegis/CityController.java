@@ -25,12 +25,14 @@ public class CityController {
     private final TelemetryForecastService forecasts;
     private final SimulationQueryRepository queries;
     private final org.springframework.boot.actuate.health.HealthEndpoint healthEndpoint;
+    private final BatchIngestionService batches;
 
-    public CityController(CityService city, TelemetryForecastService forecasts, SimulationQueryRepository queries,
+    public CityController(CityService city, TelemetryForecastService forecasts, SimulationQueryRepository queries, BatchIngestionService batches,
             org.springframework.boot.actuate.health.HealthEndpoint healthEndpoint) {
         this.city = city;
         this.forecasts = forecasts;
         this.queries = queries;
+        this.batches=batches;
         this.healthEndpoint=healthEndpoint;
     }
     @GetMapping("/departments/summary")
@@ -42,6 +44,13 @@ public class CityController {
 
     public record EventBody(String eventId, String assetId, double value, String unit, String status, Instant observedAt) {}
     public record Decision(@NotBlank String decidedBy) {}
+    public record EventBatch(List<com.fasterxml.jackson.databind.JsonNode> events) {}
+    @PostMapping("/sensors/events/batch")
+    public BatchIngestionService.Counts ingestBatch(@RequestBody EventBatch batch) {
+        if(batch.events()==null || batch.events().size()>1000)
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST,"events must contain at most 1000 items");
+        return batches.ingest(batch.events());
+    }
 
     @GetMapping("/health")
     public ResponseEntity<?> health() {

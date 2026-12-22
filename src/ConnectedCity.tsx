@@ -52,7 +52,7 @@ export default function ConnectedCity() {
   fresh.forEach(r=>seen.current.add(r.eventId));
   if(seen.current.size>10000)seen.current=new Set(fresh.map(r=>r.eventId));
   setReadings(old=>{const next={...old};for(const r of fresh){const code=r.assetId.slice(0,2);if(!next[code]||r.observedAt>=next[code].observedAt)next[code]=r;}return next});
-  setHistory(old=>{const next={...old};for(const r of fresh){const code=r.assetId.slice(0,2);next[code]=[...(next[code]??[]).slice(-59),r.value]}return next});
+  setHistory(old=>{const next={...old};for(const r of fresh){const key=r.assetId.slice(0,2)+"|"+r.unit;next[key]=[...(next[key]??[]).slice(-59),r.value]}return next});
  }
  useEffect(()=>{
   let active=true;
@@ -130,7 +130,7 @@ export default function ConnectedCity() {
  const mapValues={water:72,light:65,power:78,traffic:38,waste:68,air:70};
  const bases={water:72,light:100,power:78,traffic:38,waste:68,air:70};
  for(const key of Object.keys(mapValues) as MapId[]) mapValues[key]=Math.round(bases[key]*(targets[mapIds[key]]?.percent??100)/100);
- const series=history[selected]??[];
+ const series=history[selected+"|"+(reading?.unit??"")]??[];
  return <div className="city-app">
   <aside className="city-sidebar">
    <div className="city-brand"><div className="city-logo">A</div><div><b>AEGIS</b><small>City operations</small></div></div>
